@@ -67,8 +67,20 @@ async fn add_at(home: Home, folder: PathBuf, args: CreateTaskArgs) -> Result<Str
     let ctx = Ctx::at(home, folder.clone());
     // As for an agent's call: a computer that joined a shared board adds the task there.
     if let Net::Joined(host) = Net::load(&ctx.home) {
-        let client = ClientConfig::new(Default::default(), Implementation::new("kanzo", env!("CARGO_PKG_VERSION")));
-        let CreateTaskArgs { title, description, project, tags, status, human, priority, waits_on } = args;
+        let client = ClientConfig::new(Default::default(), Implementation::new("", env!("CARGO_PKG_VERSION")));
+        let CreateTaskArgs {
+            title,
+            description,
+            project,
+            tags,
+            status,
+            human,
+            priority,
+            waits_on,
+            assigned_to,
+            assign_many,
+            parent,
+        } = args;
         let texts = [
             ("title", Some(title)),
             ("description", description),
@@ -77,6 +89,8 @@ async fn add_at(home: Home, folder: PathBuf, args: CreateTaskArgs) -> Result<Str
             ("status", status),
             ("priority", priority),
             ("waits_on", waits_on),
+            ("assigned_to", assigned_to),
+            ("parent", parent),
         ];
         // Only what was passed, as an agent sends it.
         let mut args: serde_json::Map<_, _> =
@@ -84,11 +98,14 @@ async fn add_at(home: Home, folder: PathBuf, args: CreateTaskArgs) -> Result<Str
         if let Some(human) = human {
             args.insert("human".into(), human.into());
         }
+        if let Some(many) = assign_many {
+            args.insert("assign_many".into(), many.into());
+        }
         let mut upstream = share::Upstream::new(host, &folder, &ctx.repos, &ctx.images);
         return upstream.call(client, "create_task", Some(args)).await;
     }
     let store = ctx.home.store().map_err(|e| e.to_string())?;
-    create_task(&ctx, &store, args).map_err(|e| e.to_string())
+    create_task(&ctx, &store, args, None).map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]
@@ -214,9 +231,22 @@ fn caller(context: &RequestContext<RoleServer>) -> Option<Implementation> {
     }
 }
 
-/// What a comment from this client is signed with, when it has named itself.
+/// Optional HTTP header overriding `clientInfo.name` for clients that share one fixed name.
+const AGENT_HEADER: &str = "x-kanzo-agent";
+
+/// What this client is named as: `X-Kanzo-Agent` header when non-empty, else `clientInfo.name`.
 fn client_name(context: &RequestContext<RoleServer>) -> Option<String> {
-    caller(context).map(|i| i.name).filter(|n| !n.is_empty())
+    if let Some(name) = context
+        .extensions
+        .get::<Parts>()
+        .and_then(|parts| parts.headers.get(AGENT_HEADER))
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    caller(context).map(|i| i.name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 /// The folder's repos, and the remote each came from.
@@ -279,7 +309,7 @@ struct ListTasksArgs {
     /// One column, or "all". Done is left out by default.
     status: Option<String>,
     /// Words, or tag: status: project: title: description: url: comment: id: comments: images: created: updated:
-    /// priority: is:human is:waiting has: no:, like tag:bug -status:done. Includes done.
+    /// priority: assigned: from: is:human is:waiting has: no:, like tag:bug -status:done assigned:lens. Includes done.
     filter: Option<String>,
 }
 
@@ -307,6 +337,12 @@ pub struct CreateTaskArgs {
     pub priority: Option<String>,
     /// Tasks it waits on, like api#12.
     pub waits_on: Option<String>,
+    /// Canonical agent id to assign the task to (blank = shared).
+    pub assigned_to: Option<String>,
+    /// Fan-out to multiple canonical agents: 0 = shared, 1 = single task, >= 2 = parent + one subtask per agent.
+    pub assign_many: Option<Vec<String>>,
+    /// Parent task key (like api#1) to link this task as a subtask in the same project.
+    pub parent: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -335,6 +371,12 @@ struct UpdateTaskArgs {
     comment: Option<String>,
     /// Asks the user to look; the task's next move clears it.
     escalated: Option<bool>,
+    /// Canonical agent id to assign the task to; "" clears.
+    assigned_to: Option<String>,
+    /// Fan-out to multiple canonical agents; existing subtasks matching an agent are not duplicated.
+    assign_many: Option<Vec<String>>,
+    /// Parent task key (like api#1) to attach/move as a subtask; "" detaches.
+    parent: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -360,7 +402,7 @@ struct LinkRepoArgs {
 struct NextTaskArgs {
     /// Slug, or "all".
     project: Option<String>,
-    /// As in list_tasks, like tag:bug.
+    /// As in list_tasks, like tag:bug, assigned:lens, from:khai, has:assigned, no:from.
     filter: Option<String>,
 }
 
@@ -526,7 +568,11 @@ impl Kanzo {
                     if t.human {
                         people += 1;
                     } else {
-                        task_line(&mut out, t, &properties);
+                        let doing_ago = match (t.status == "doing", t.doing_since.as_deref()) {
+                            (true, Some(since)) => Some(store.minutes_since(since)?.unwrap_or(0).max(0)),
+                            _ => None,
+                        };
+                        task_line(&mut out, t, &properties, doing_ago);
                         out.push('\n');
                     }
                 }
@@ -572,9 +618,10 @@ impl Kanzo {
     async fn create_task(
         &self,
         Parameters(args): Parameters<CreateTaskArgs>,
-        ext: Extensions,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(self.run_for(&ext, move |ctx, store| create_task(ctx, store, args)).await)
+        let created_by = client_name(&context);
+        Ok(self.run_for(&context.extensions, move |ctx, store| create_task(ctx, store, args, created_by)).await)
     }
 
     #[tool(description = "Change the fields you pass.")]
@@ -596,23 +643,60 @@ impl Kanzo {
                 // A comment that is present but empty or too long is refused, with the rest of the update.
                 let comment = args.comment.as_deref().map(|body| store::NewComment { author: &author, body });
                 let noted = comment.is_some();
-                let after = store.update_task_with_comment(
-                    before.id,
-                    TaskPatch {
-                        title: args.title,
-                        description: args.description,
-                        status,
-                        tags: args.tags,
-                        project_id,
-                        human: args.human,
-                        priority: args.priority,
-                        url: args.url,
-                        waits_on: args.waits_on,
-                        escalated: args.escalated,
-                        taken_by,
-                    },
-                    comment,
-                )?;
+                let parent_id = match args.parent.as_deref() {
+                    None => None,
+                    Some(raw) if raw.trim().is_empty() => Some(None),
+                    Some(raw) => Some(Some(store.find_task(raw)?.id)),
+                };
+                let (after, children, created) = if let Some(many) = args.assign_many {
+                    if args.assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                        return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
+                    }
+                    let res = store.update_task_fanout(
+                        before.id,
+                        TaskPatch {
+                            title: args.title,
+                            description: args.description,
+                            status,
+                            tags: args.tags,
+                            project_id,
+                            human: args.human,
+                            priority: args.priority,
+                            url: args.url,
+                            waits_on: args.waits_on,
+                            escalated: args.escalated,
+                            taken_by,
+                            created_by: None,
+                            assigned_to: None,
+                            parent_id,
+                        },
+                        &many,
+                        comment,
+                    )?;
+                    (res.parent, res.children, res.created)
+                } else {
+                    let after = store.update_task_with_comment(
+                        before.id,
+                        TaskPatch {
+                            title: args.title,
+                            description: args.description,
+                            status,
+                            tags: args.tags,
+                            project_id,
+                            human: args.human,
+                            priority: args.priority,
+                            url: args.url,
+                            waits_on: args.waits_on,
+                            escalated: args.escalated,
+                            taken_by,
+                            created_by: None,
+                            assigned_to: args.assigned_to,
+                            parent_id,
+                        },
+                        comment,
+                    )?;
+                    (after, Vec::new(), Vec::new())
+                };
                 let was = if before.project != after.project { format!("{} -> ", before.key()) } else { String::new() };
                 let moved = if before.status != after.status {
                     format!(", {} -> {}", before.status, after.status)
@@ -621,6 +705,13 @@ impl Kanzo {
                 };
                 let mut out =
                     format!("Updated {was}{}{moved}: {}{}", after.key(), after.title, waits_note(store, &after)?);
+                if !children.is_empty() {
+                    let list: Vec<String> = children
+                        .iter()
+                        .map(|c| format!("{} ({})", c.key(), c.assigned_to.as_deref().unwrap_or("shared")))
+                        .collect();
+                    let _ = write!(out, "\nSubtasks ({}, {} new): {}", children.len(), created.len(), list.join(", "));
+                }
                 if noted {
                     let _ = write!(out, "\nComment added as {author}.");
                 }
@@ -658,18 +749,49 @@ impl Kanzo {
                 let project = ctx.scope(store, args.project.as_deref())?;
                 let id = project.as_ref().map(|p| p.id);
                 let filter = args.filter.as_deref().unwrap_or("");
-                match store.next_task_matching(id, filter, taken_by.as_deref())? {
-                    Some(task) => Ok(format!("Moved to {}:\n{}", task.status, task_detail(ctx, store, &task)?)),
+                let (task, released) = store.next_task_matching_with_released(id, filter, taken_by.as_deref())?;
+                let prefix = if released.is_empty() {
+                    String::new()
+                } else {
+                    let keys: Vec<String> = released.iter().map(store::ReleasedTask::key).collect();
+                    format!("Returned {} stale doing task(s) to todo ({}).\n", released.len(), keys.join(", "))
+                };
+                match task {
+                    Some(task) => Ok(format!("{prefix}Moved to {}:\n{}", task.status, task_detail(ctx, store, &task)?)),
                     None => {
-                        let waiting = store.waiting_in_todo(id, filter)?;
+                        let waiting = store.waiting_in_todo(id, filter, taken_by.as_deref())?;
                         let scope = project.map_or("any project".into(), |p| p.slug);
                         Ok(match waiting {
-                            0 => format!("Nothing in todo for {scope}."),
-                            1 => format!("Nothing ready in todo for {scope}: 1 task waits on others."),
-                            n => format!("Nothing ready in todo for {scope}: {n} tasks wait on others."),
+                            0 => format!("{prefix}Nothing in todo for {scope}."),
+                            1 => format!("{prefix}Nothing ready in todo for {scope}: 1 task waits on others."),
+                            n => format!("{prefix}Nothing ready in todo for {scope}: {n} tasks wait on others."),
                         })
                     }
                 }
+            })
+            .await)
+    }
+
+    #[tool(description = "Return any stale doing tasks back to todo and list them.")]
+    async fn release_stale(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run(|_, store| {
+                let released = store.release_stale()?;
+                if released.is_empty() {
+                    return Ok("No stale doing tasks.".into());
+                }
+                let mut out = format!("Returned {} stale doing task(s) to todo.", released.len());
+                for r in &released {
+                    match r.taken_by.as_deref() {
+                        Some(by) => {
+                            let _ = write!(out, "\n- {} (was taken by {by}, {}m)", r.key(), r.minutes);
+                        }
+                        None => {
+                            let _ = write!(out, "\n- {} ({}m)", r.key(), r.minutes);
+                        }
+                    }
+                }
+                Ok(out)
             })
             .await)
     }
@@ -727,11 +849,72 @@ impl ServerHandler for Kanzo {
 }
 
 /// What the create_task tool does, for `kanzo add` too.
-fn create_task(ctx: &Ctx, store: &Store, args: CreateTaskArgs) -> store::Result<String> {
-    let CreateTaskArgs { title, description, project, tags, status, human, priority, waits_on } = args;
+fn create_task(
+    ctx: &Ctx,
+    store: &Store,
+    args: CreateTaskArgs,
+    created_by: Option<String>,
+) -> store::Result<String> {
+    let CreateTaskArgs {
+        title,
+        description,
+        project,
+        tags,
+        status,
+        human,
+        priority,
+        waits_on,
+        assigned_to,
+        assign_many,
+        parent,
+    } = args;
     let project = ctx.project(store, project.as_deref())?;
     let status = status.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let patch = TaskPatch { description, status, tags, human, priority, waits_on, ..Default::default() };
+    let parent_id = match parent.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => Some(Some(store.find_task(raw)?.id)),
+    };
+    if let Some(many) = assign_many {
+        if assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+            return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
+        }
+        let patch = TaskPatch {
+            description,
+            status,
+            tags,
+            human,
+            priority,
+            waits_on,
+            created_by,
+            parent_id,
+            ..Default::default()
+        };
+        let res = store.create_task_fanout(project.id, &title, patch, &many)?;
+        let t = &res.parent;
+        let mut out = format!("Created {} in {}: {}{}", t.key(), t.status, t.title, waits_note(store, t)?);
+        if !res.children.is_empty() {
+            let list: Vec<String> = res
+                .children
+                .iter()
+                .map(|c| format!("{} ({})", c.key(), c.assigned_to.as_deref().unwrap_or("shared")))
+                .collect();
+            let _ = write!(out, "\nSubtasks ({}): {}", res.children.len(), list.join(", "));
+        }
+        return Ok(out);
+    }
+    let patch = TaskPatch {
+        description,
+        status,
+        tags,
+        human,
+        priority,
+        waits_on,
+        created_by,
+        assigned_to,
+        parent_id,
+        ..Default::default()
+    };
     let t = store.create_task_in(project.id, &title, patch)?;
     Ok(format!("Created {} in {}: {}{}", t.key(), t.status, t.title, waits_note(store, &t)?))
 }
@@ -740,7 +923,7 @@ fn shown(hidden: &[String], property: &str) -> bool {
     !hidden.iter().any(|p| p == property)
 }
 
-fn task_line(out: &mut String, t: &Task, hidden: &[String]) {
+fn task_line(out: &mut String, t: &Task, hidden: &[String], doing_ago: Option<i64>) {
     match &t.taken_by {
         Some(by) => {
             let _ = write!(out, "{} [{} by {by}] ", t.key(), t.status);
@@ -765,6 +948,31 @@ fn task_line(out: &mut String, t: &Task, hidden: &[String]) {
         n => {
             let _ = write!(out, " ({n} comments)");
         }
+    }
+    if t.status == "doing"
+        && let Some(since) = &t.doing_since
+    {
+        let ago = doing_ago.unwrap_or(0);
+        let doing = match &t.taken_by {
+            Some(by) => format!("Doing since: {} ({ago}m ago by {by})", short_time(since)),
+            None => format!("Doing since: {} ({ago}m ago)", short_time(since)),
+        };
+        let _ = write!(out, " | {doing}");
+    }
+    if let Some(to) = &t.assigned_to {
+        let _ = write!(out, " | Assigned to: {to}");
+    }
+    if let Some(pid) = t.parent_id {
+        let _ = write!(out, " | Parent: {}#{pid}", t.project);
+    }
+    if t.children_total > 0 || t.missing_children > 0 {
+        let _ = write!(out, " | Subtasks: {}/{} done", t.children_done, t.children_total);
+        if t.missing_children > 0 {
+            let _ = write!(out, " ({} missing)", t.missing_children);
+        }
+    }
+    if let Some(from) = &t.created_by {
+        let _ = write!(out, " | From: {from}");
     }
 }
 
@@ -828,6 +1036,45 @@ fn task_detail(ctx: &Ctx, store: &Store, t: &Task) -> store::Result<String> {
     }
     if !t.url.is_empty() && shown(&hidden, "url") {
         let _ = write!(out, "\nurl: {}", t.url);
+    }
+    if t.status == "doing"
+        && let Some(since) = &t.doing_since
+    {
+        let ago = store.minutes_since(since)?.unwrap_or(0).max(0);
+        match &t.taken_by {
+            Some(by) => {
+                let _ = write!(out, "\nDoing since: {} ({ago}m ago by {by})", short_time(since));
+            }
+            None => {
+                let _ = write!(out, "\nDoing since: {} ({ago}m ago)", short_time(since));
+            }
+        }
+    }
+    if let Some(to) = &t.assigned_to {
+        let _ = write!(out, "\nAssigned to: {to}");
+    }
+    if let Some(pid) = t.parent_id
+        && let Some(parent) = store.parent_link(pid)?
+    {
+        let _ = write!(out, "\nParent: {}#{} [{}] {}", parent.project, parent.id, parent.status, parent.title);
+    }
+    let children = store.child_links(t.id)?;
+    if !children.is_empty() || t.missing_children > 0 {
+        let _ = write!(out, "\nSubtasks ({}/{} done):", t.children_done, t.children_total);
+        if t.missing_children > 0 {
+            let _ = write!(
+                out,
+                " ({} deleted subtask missing; will not auto-complete)",
+                t.missing_children
+            );
+        }
+        for c in &children {
+            let who = c.assigned_to.as_deref().unwrap_or("shared");
+            let _ = write!(out, "\n- {}#{} [{}: {}] {}", c.project, c.id, who, c.status, c.title);
+        }
+    }
+    if let Some(from) = &t.created_by {
+        let _ = write!(out, "\nFrom: {from}");
     }
     out.push('\n');
     if !t.description.is_empty() && shown(&hidden, "description") {
@@ -1407,7 +1654,8 @@ mod tests {
     #[test]
     fn update_task_takes_an_optional_comment_and_escalation_and_the_tool_list_keeps_ten_tools() {
         let router = Kanzo::tools();
-        assert_eq!(router.map.len(), 10);
+        // 10 original tools + release_stale.
+        assert_eq!(router.map.len(), 11);
         let route = router.map.values().find(|r| r.attr.name == "update_task").unwrap();
         let schema = &route.attr.input_schema;
         assert_eq!(schema["properties"]["comment"]["type"], "string");
@@ -1453,5 +1701,758 @@ mod tests {
         let hint = ctx.project(&store, None).unwrap_err().to_string();
         assert!(hint.contains(store::ALL_ARCHIVED), "{hint}");
         assert!(hint.contains("create_project and repo \"me/new\""), "{hint}");
+    }
+
+    #[test]
+    fn mcp_sets_created_by_and_enforces_assigned_to() {
+        block_on(async {
+            let (dir, home, _) = board();
+            let mut agent = Agent::start(home.clone(), dir.path());
+
+            let router = Kanzo::tools();
+            let create = router.map.values().find(|r| r.attr.name == "create_task").unwrap();
+            assert_eq!(create.attr.input_schema["properties"]["assigned_to"]["type"], "string");
+            assert!(create.attr.input_schema["properties"].get("created_by").is_none());
+
+            let args = json!({ "title": "For Lens", "project": "api", "assigned_to": "lens" });
+            let reply = agent.send(call_message("create_task", args, stateless(Some("khai")))).await.unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+            let listed = agent
+                .send(call_message("list_tasks", json!({ "project": "api", "filter": "assigned:lens" }), stateless(None)))
+                .await
+                .unwrap();
+            let listed = text(&listed);
+            assert_eq!(listed.lines().count(), 1, "{listed}");
+            assert!(listed.contains("api#2 [todo] For Lens | Assigned to: lens | From: khai"), "{listed}");
+
+            let detail = agent
+                .send(call_message("get_task", json!({ "id": "api#2" }), stateless(None)))
+                .await
+                .unwrap();
+            let detail = text(&detail);
+            assert!(detail.contains("\nAssigned to: lens\nFrom: khai"), "{detail}");
+
+            // "forge" skips api#2 (assigned to lens) and takes api#1 (shared).
+            let forge = agent
+                .send(call_message("next_task", json!({ "project": "api" }), stateless(Some("forge"))))
+                .await
+                .unwrap();
+            assert!(text(&forge).starts_with("Moved to doing:\napi#1 Ship it"), "{forge}");
+
+            // "forge" still cannot take api#2 even with an explicit filter.
+            let blocked = agent
+                .send(call_message(
+                    "next_task",
+                    json!({ "project": "api", "filter": "assigned:lens" }),
+                    stateless(Some("forge")),
+                ))
+                .await
+                .unwrap();
+            assert!(text(&blocked).contains("Nothing in todo"), "{blocked}");
+
+            // "lens" takes api#2 (case-insensitive) and sees Assigned to / From lines.
+            let lens = agent
+                .send(call_message("next_task", json!({ "project": "api" }), stateless(Some("LENS"))))
+                .await
+                .unwrap();
+            let lens = text(&lens);
+            assert!(lens.starts_with("Moved to doing:\napi#2 For Lens"), "{lens}");
+            assert!(lens.contains("\nAssigned to: lens\nFrom: khai"), "{lens}");
+
+            // Clearing assigned_to via update_task leaves created_by intact.
+            agent
+                .send(call_message("update_task", json!({ "id": "api#2", "assigned_to": "" }), stateless(Some("khai"))))
+                .await
+                .unwrap();
+            let saved = home.store().unwrap().get_task(2).unwrap();
+            assert_eq!(saved.assigned_to, None);
+            assert_eq!(saved.created_by.as_deref(), Some("khai"));
+        });
+    }
+
+    #[test]
+    fn mcp_shows_doing_since_releases_stale_and_reports_returned_count() {
+        block_on(async {
+            let (dir, home, task) = board();
+            let mut agent = Agent::start(home.clone(), dir.path());
+
+            let router = Kanzo::tools();
+            assert!(router.map.values().any(|r| r.attr.name == "release_stale"));
+
+            // Claim task as alice; N=0 so no "Returned" line.
+            let taken = agent
+                .send(call_message("next_task", json!({ "project": "api" }), stateless(Some("alice"))))
+                .await
+                .unwrap();
+            let taken = text(&taken);
+            assert!(taken.starts_with("Moved to doing:\n"), "{taken}");
+            assert!(!taken.contains("Returned "), "{taken}");
+            assert!(taken.contains("\nDoing since: "), "{taken}");
+            assert!(taken.contains("m ago by alice)"), "{taken}");
+
+            // list_tasks stays single-line with " | ", and get_task stays multi-line.
+            let listed = agent
+                .send(call_message("list_tasks", json!({ "project": "api" }), stateless(None)))
+                .await
+                .unwrap();
+            let listed = text(&listed);
+            assert_eq!(listed.lines().count(), 1, "{listed}");
+            assert!(listed.contains(" | Doing since: ") && listed.contains("m ago by alice)"), "{listed}");
+
+            let detail = agent
+                .send(call_message("get_task", json!({ "id": task.key() }), stateless(None)))
+                .await
+                .unwrap();
+            let detail = text(&detail);
+            assert!(detail.contains("\nDoing since: ") && detail.contains("m ago by alice)"), "{detail}");
+
+            // Backdate doing_since by 45 minutes; bob's next_task returns it and re-claims it.
+            home.store()
+                .unwrap()
+                .conn_for_tests()
+                .execute(
+                    "UPDATE tasks SET doing_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-45 minutes') WHERE id = ?1",
+                    [task.id],
+                )
+                .unwrap();
+            let bob = agent
+                .send(call_message("next_task", json!({ "project": "api" }), stateless(Some("bob"))))
+                .await
+                .unwrap();
+            let bob = text(&bob);
+            assert!(bob.starts_with("Returned 1 stale doing task(s) to todo (api#1).\nMoved to doing:\n"), "{bob}");
+            assert!(bob.contains("Task tu dong tra ve todo: doing qua han ("), "{bob}");
+            assert!(bob.contains("taken_by cu: alice)."), "{bob}");
+
+            // Backdate again and call release_stale explicitly, then verify idempotency.
+            home.store()
+                .unwrap()
+                .conn_for_tests()
+                .execute(
+                    "UPDATE tasks SET doing_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 minutes') WHERE id = ?1",
+                    [task.id],
+                )
+                .unwrap();
+            let rel1 = agent.send(call_message("release_stale", json!({}), stateless(Some("monitor")))).await.unwrap();
+            let rel1 = text(&rel1);
+            assert!(rel1.starts_with("Returned 1 stale doing task(s) to todo.\n- api#1 (was taken by bob, "), "{rel1}");
+
+            let rel2 = agent.send(call_message("release_stale", json!({}), stateless(Some("monitor")))).await.unwrap();
+            assert_eq!(text(&rel2), "No stale doing tasks.");
+
+            // Task entered doing via update_task with unnamed client (taken_by = NULL): no "by none".
+            agent
+                .send(call_message("update_task", json!({ "id": "api#1", "status": "doing" }), stateless(None)))
+                .await
+                .unwrap();
+            let listed_anon = agent
+                .send(call_message("list_tasks", json!({ "project": "api" }), stateless(None)))
+                .await
+                .unwrap();
+            let listed_anon = text(&listed_anon);
+            assert_eq!(listed_anon.lines().count(), 1, "{listed_anon}");
+            assert!(listed_anon.contains(" | Doing since: ") && listed_anon.contains("m ago)"), "{listed_anon}");
+            assert!(!listed_anon.contains("by none"), "{listed_anon}");
+
+            let detail_anon = agent
+                .send(call_message("get_task", json!({ "id": "api#1" }), stateless(None)))
+                .await
+                .unwrap();
+            let detail_anon = text(&detail_anon);
+            assert!(detail_anon.contains("\nDoing since: ") && detail_anon.contains("m ago)"), "{detail_anon}");
+            assert!(!detail_anon.contains("by none"), "{detail_anon}");
+
+            home.store()
+                .unwrap()
+                .conn_for_tests()
+                .execute(
+                    "UPDATE tasks SET doing_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-45 minutes') WHERE id = ?1",
+                    [task.id],
+                )
+                .unwrap();
+            let rel_anon =
+                agent.send(call_message("release_stale", json!({}), stateless(Some("monitor")))).await.unwrap();
+            let rel_anon = text(&rel_anon);
+            assert!(rel_anon.starts_with("Returned 1 stale doing task(s) to todo.\n- api#1 ("), "{rel_anon}");
+            assert!(!rel_anon.contains("none"), "{rel_anon}");
+        });
+    }
+
+    #[test]
+    fn joined_unnamed_and_whitespace_clients_stay_anonymous_and_add_forwards_assigned_to() {
+        block_on(async {
+            let (_host_dir, host, _) = board();
+            host.store().unwrap().link_repo("api", "acme/api").unwrap();
+            {
+                let s = host.store().unwrap();
+                let api = s.find_project("api").unwrap();
+                s.create_task_in(
+                    api.id,
+                    "For forge",
+                    TaskPatch { assigned_to: Some("forge".into()), ..Default::default() },
+                )
+                .unwrap();
+                s.create_task_in(
+                    api.id,
+                    "For ember",
+                    TaskPatch { assigned_to: Some("ember".into()), ..Default::default() },
+                )
+                .unwrap();
+            }
+            let port = shared(host.clone()).await;
+            let guest_dir = tempfile::tempdir().unwrap();
+            std::fs::write(guest_dir.path().join(share::FILE), format!("join 127.0.0.1:{port}\n")).unwrap();
+            let guest = Home::open(guest_dir.path().to_path_buf()).unwrap();
+            let folder = checkout("https://github.com/acme/api");
+
+            // kanzo add over Net::Joined keeps created_by = NULL and forwards assigned_to.
+            let added = add_at(
+                guest.clone(),
+                folder.path().into(),
+                parsed(json!({ "title": "CLI assigned", "assigned_to": "lens" })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(added, "Created api#4 in todo: CLI assigned");
+            let t4 = host.store().unwrap().find_task("api#4").unwrap();
+            assert_eq!(t4.created_by, None);
+            assert_eq!(t4.assigned_to.as_deref(), Some("lens"));
+
+            let mut agent = Agent::start(guest, folder.path());
+
+            // Stateless unnamed client creates task with created_by = None.
+            agent
+                .send(call_message("create_task", json!({ "title": "Stateless anon", "project": "api" }), stateless(None)))
+                .await
+                .unwrap();
+            let t5 = host.store().unwrap().find_task("api#5").unwrap();
+            assert_eq!(t5.created_by, None);
+
+            // Whitespace-only client name creates task with created_by = None.
+            agent
+                .send(call_message(
+                    "create_task",
+                    json!({ "title": "Whitespace anon", "project": "api" }),
+                    stateless(Some("   ")),
+                ))
+                .await
+                .unwrap();
+            let t6 = host.store().unwrap().find_task("api#6").unwrap();
+            assert_eq!(t6.created_by, None);
+
+            // Unnamed client still signs comments as "agent".
+            let c = agent
+                .send(call_message("add_comment", json!({ "id": "api#1", "body": "Anon note" }), stateless(None)))
+                .await
+                .unwrap();
+            assert!(text(&c).contains("as agent"), "{c}");
+            assert_eq!(host.store().unwrap().list_comments(1).unwrap().last().unwrap().author, "agent");
+
+            // Unnamed client cannot claim tasks assigned to "forge" or "ember".
+            let blocked_forge = agent
+                .send(call_message(
+                    "next_task",
+                    json!({ "project": "api", "filter": "assigned:forge" }),
+                    stateless(None),
+                ))
+                .await
+                .unwrap();
+            assert!(text(&blocked_forge).contains("Nothing in todo"), "{blocked_forge}");
+            let blocked_ember = agent
+                .send(call_message(
+                    "next_task",
+                    json!({ "project": "api", "filter": "assigned:ember" }),
+                    stateless(Some("   ")),
+                ))
+                .await
+                .unwrap();
+            assert!(text(&blocked_ember).contains("Nothing in todo"), "{blocked_ember}");
+
+            // Stateful client initialized with empty name "" stays anonymous.
+            let mut stateful = Agent::start(Home::open(guest_dir.path().to_path_buf()).unwrap(), folder.path());
+            let init = json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "", "version": "1.0" }
+            });
+            stateful.send(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": init })).await;
+            stateful.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "create_task", "arguments": { "title": "Stateful empty", "project": "api" } }
+            });
+            stateful.send(call).await.unwrap();
+            let t7 = host.store().unwrap().find_task("api#7").unwrap();
+            assert_eq!(t7.created_by, None);
+
+            // Cross-project next_task reports the released task key in parentheses.
+            host.store().unwrap().create_project("web", "Web", None).unwrap();
+            host.store()
+                .unwrap()
+                .move_task(1, "doing", None)
+                .unwrap();
+            host.store()
+                .unwrap()
+                .conn_for_tests()
+                .execute(
+                    "UPDATE tasks SET doing_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-45 minutes') WHERE id = 1",
+                    [],
+                )
+                .unwrap();
+            let web_next = agent
+                .send(call_message("next_task", json!({ "project": "web" }), stateless(Some("bob"))))
+                .await
+                .unwrap();
+            assert!(
+                text(&web_next).starts_with("Returned 1 stale doing task(s) to todo (api#1).\nNothing in todo for web."),
+                "{web_next}"
+            );
+        });
+    }
+
+    /// A raw HTTP `POST /mcp` with optional extra headers; returns `(status, headers, body)`.
+    async fn post_http(port: u16, extra_headers: &[(&str, &str)], message: Value) -> (u16, String, String) {
+        let body = message.to_string();
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut head = format!(
+            "POST /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (name, value) in extra_headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        conn.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).await.unwrap();
+        let (resp_head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status = resp_head.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0);
+        (status, resp_head.to_string(), resp_body.to_string())
+    }
+
+    fn jsonrpc_from_http(body: &str) -> Value {
+        if body.trim_start().starts_with('{') {
+            serde_json::from_str(body).unwrap()
+        } else {
+            body.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data:")?.trim()).ok())
+                .find(|v| v.get("id").is_some())
+                .unwrap_or_else(|| panic!("no jsonrpc message in: {body:?}"))
+        }
+    }
+
+    fn header_value<'a>(resp_head: &'a str, name: &str) -> Option<&'a str> {
+        resp_head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    #[test]
+    fn x_kanzo_agent_header_overrides_client_info_and_survives_joined_forward() {
+        block_on(async {
+            let (_dir, home, task) = board();
+            let host_port = shared(home.clone()).await;
+
+            // Guest proxy mirroring `web::forward` for Net::Joined.
+            let forward_host = format!("127.0.0.1:{host_port}");
+            let guest_app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+                let host = forward_host.clone();
+                async move { share::forward(&host, req).await }
+            });
+            let guest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let guest_port = guest_listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(guest_listener, guest_app).await });
+
+            // Stateful HTTP session with fixed clientInfo.name = "hermes-agent".
+            let init = json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "hermes-agent", "version": "1.0" }
+                }
+            });
+            let (status, head, _) = post_http(host_port, &[], init).await;
+            assert_eq!(status, 200);
+            let session_id = header_value(&head, "mcp-session-id").unwrap().to_string();
+            let (status, _, _) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id)],
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            )
+            .await;
+            assert!(status == 200 || status == 202, "{status}");
+            let call_stateful = |name: &str, args: Value| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                })
+            };
+
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "khai")],
+                call_stateful("create_task", json!({ "title": "For khai", "project": "api", "assigned_to": "khai" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).starts_with("Created api#2"), "{body}");
+            let t2 = home.store().unwrap().find_task("api#2").unwrap();
+            assert_eq!(t2.created_by.as_deref(), Some("khai"));
+            assert_eq!(t2.assigned_to.as_deref(), Some("khai"));
+
+            // No header -> falls back to clientInfo.name ("hermes-agent").
+            // Simulate a legacy row assigned to "hermes-agent" via SQL so the claim test stays intact.
+            post_http(
+                host_port,
+                &[("mcp-session-id", &session_id)],
+                call_stateful("create_task", json!({ "title": "No header", "project": "api" })),
+            )
+            .await;
+            let t3 = home.store().unwrap().find_task("api#3").unwrap();
+            assert_eq!(t3.created_by.as_deref(), Some("hermes-agent"));
+            home.store()
+                .unwrap()
+                .conn_for_tests()
+                .execute("UPDATE tasks SET assigned_to = 'hermes-agent' WHERE id = ?1", [t3.id])
+                .unwrap();
+
+            // Empty header -> falls back to clientInfo.name ("hermes-agent").
+            post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "")],
+                call_stateful("create_task", json!({ "title": "Empty header", "project": "api" })),
+            )
+            .await;
+            assert_eq!(home.store().unwrap().find_task("api#4").unwrap().created_by.as_deref(), Some("hermes-agent"));
+
+            // Whitespace-only header -> falls back to clientInfo.name ("hermes-agent").
+            post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "   ")],
+                call_stateful("create_task", json!({ "title": "Spaces header", "project": "api" })),
+            )
+            .await;
+            assert_eq!(home.store().unwrap().find_task("api#5").unwrap().created_by.as_deref(), Some("hermes-agent"));
+
+            // Leading/trailing spaces in header are trimmed.
+            post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "  khai  ")],
+                call_stateful("create_task", json!({ "title": "Trimmed header", "project": "api" })),
+            )
+            .await;
+            assert_eq!(home.store().unwrap().find_task("api#6").unwrap().created_by.as_deref(), Some("khai"));
+
+            // add_comment and update_task use X-Kanzo-Agent for author and taken_by.
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "  lens  ")],
+                call_stateful("add_comment", json!({ "id": "api#1", "body": "from lens" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("as lens"), "{body}");
+            assert_eq!(authors(&home, &task).last().map(String::as_str), Some("lens"));
+
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "khai")],
+                call_stateful("update_task", json!({ "id": "api#2", "status": "doing", "comment": "starting" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("as khai"), "{body}");
+            assert_eq!(home.store().unwrap().find_task("api#2").unwrap().taken_by.as_deref(), Some("khai"));
+            assert_eq!(
+                home.store().unwrap().list_comments(t2.id).unwrap().last().unwrap().author,
+                "khai"
+            );
+            // Reset api#2 back to todo for next_task checks below.
+            home.store().unwrap().move_task(t2.id, "todo", None).unwrap();
+
+            // next_task enforces assigned_to using X-Kanzo-Agent: lens cannot claim api#2, khai can.
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "lens")],
+                call_stateful("next_task", json!({ "project": "api", "filter": "assigned:khai" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("Nothing in todo"), "{body}");
+
+            // Header-less "hermes-agent" can claim api#3 (assigned to hermes-agent), not api#2 (assigned to khai).
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id)],
+                call_stateful("next_task", json!({ "project": "api", "filter": "assigned:khai" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("Nothing in todo"), "{body}");
+
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id)],
+                call_stateful("next_task", json!({ "project": "api", "filter": "assigned:hermes-agent" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("api#3"), "{body}");
+            assert_eq!(home.store().unwrap().find_task("api#3").unwrap().taken_by.as_deref(), Some("hermes-agent"));
+
+            // Net::Joined HTTP forward preserves X-Kanzo-Agent from guest to host (stateless & clientInfo="hermes-agent").
+            fn stateless_headers<'a>(agent: &'a str, tool: &'a str) -> [(&'a str, &'a str); 4] {
+                [
+                    ("MCP-Protocol-Version", STATELESS),
+                    ("Mcp-Method", "tools/call"),
+                    ("Mcp-Name", tool),
+                    ("X-Kanzo-Agent", agent),
+                ]
+            }
+            let (_, _, body) = post_http(
+                guest_port,
+                &stateless_headers("khai", "create_task"),
+                call_message(
+                    "create_task",
+                    json!({ "title": "Via guest", "project": "api", "assigned_to": "khai" }),
+                    stateless(Some("hermes-agent")),
+                ),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).starts_with("Created api#7"), "{body}");
+            let t7 = home.store().unwrap().find_task("api#7").unwrap();
+            assert_eq!(t7.created_by.as_deref(), Some("khai"));
+            assert_eq!(t7.assigned_to.as_deref(), Some("khai"));
+
+            let (_, _, body) = post_http(
+                guest_port,
+                &stateless_headers("lens", "next_task"),
+                call_message("next_task", json!({ "project": "api", "filter": "assigned:khai" }), stateless(Some("hermes-agent"))),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("Nothing in todo"), "{body}");
+
+            let (_, _, body) = post_http(
+                guest_port,
+                &stateless_headers("khai", "next_task"),
+                call_message("next_task", json!({ "project": "api", "filter": "assigned:khai" }), stateless(Some("hermes-agent"))),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("api#2"), "{body}");
+            assert_eq!(home.store().unwrap().find_task("api#2").unwrap().taken_by.as_deref(), Some("khai"));
+
+            // Empty header with no clientInfo -> None.
+            let (_, _, body) = post_http(
+                host_port,
+                &[
+                    ("MCP-Protocol-Version", STATELESS),
+                    ("Mcp-Method", "tools/call"),
+                    ("Mcp-Name", "create_task"),
+                    ("X-Kanzo-Agent", "   "),
+                ],
+                call_message("create_task", json!({ "title": "No name at all", "project": "api" }), stateless(None)),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).starts_with("Created api#8"), "{body}");
+            assert_eq!(home.store().unwrap().find_task("api#8").unwrap().created_by, None);
+        });
+    }
+
+    #[test]
+    fn mcp_and_cli_add_reject_unknown_assigned_to() {
+        block_on(async {
+            let (_host_dir, host, task) = board();
+            host.store().unwrap().link_repo("api", "acme/api").unwrap();
+            let port = shared(host.clone()).await;
+            let guest_dir = tempfile::tempdir().unwrap();
+            std::fs::write(guest_dir.path().join(share::FILE), format!("join 127.0.0.1:{port}\n")).unwrap();
+            let guest = Home::open(guest_dir.path().to_path_buf()).unwrap();
+            let folder = checkout("https://github.com/acme/api");
+
+            let mut local = Agent::start(host.clone(), folder.path());
+
+            // create_task rejects typos, retired agents, and removed Antigravity agents without creating a task.
+            for bad in ["khaii", "orion", "atlas", "an", "minh", "phong"] {
+                let res = local
+                    .send(call_message(
+                        "create_task",
+                        json!({ "title": "Bad", "project": "api", "assigned_to": bad }),
+                        stateless(Some("khai")),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(res["result"]["isError"], true, "bad={bad}: {res}");
+                assert!(
+                    text(&res).contains("unknown agent") && text(&res).contains("forge, khai, lens, kai, nexus, ember"),
+                    "{res}"
+                );
+            }
+            assert_eq!(host.store().unwrap().list_tasks(None, None).unwrap().len(), 1);
+
+            // create_task trims and lowercases a valid agent.
+            let ok = local
+                .send(call_message(
+                    "create_task",
+                    json!({ "title": "For Lens", "project": "api", "assigned_to": "  LENS  " }),
+                    stateless(Some("khai")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(ok["result"]["isError"], false, "{ok}");
+            let t2 = host.store().unwrap().find_task("api#2").unwrap();
+            assert_eq!(t2.assigned_to.as_deref(), Some("lens"));
+
+            // update_task rejects invalid assigned_to and leaves existing fields and comments intact.
+            let err = local
+                .send(call_message(
+                    "update_task",
+                    json!({ "id": "api#2", "title": "Changed", "assigned_to": "khaii", "comment": "Nope" }),
+                    stateless(Some("khai")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(err["result"]["isError"], true, "{err}");
+            assert!(text(&err).contains("unknown agent"), "{err}");
+            let after = host.store().unwrap().get_task(t2.id).unwrap();
+            assert_eq!(after.title, "For Lens");
+            assert_eq!(after.assigned_to.as_deref(), Some("lens"));
+            assert!(host.store().unwrap().list_comments(t2.id).unwrap().is_empty());
+
+            // Local kanzo add rejects invalid assigned_to and normalizes valid agent.
+            let cli_err = add_at(
+                host.clone(),
+                folder.path().into(),
+                parsed(json!({ "title": "CLI bad", "assigned_to": "khaii" })),
+            )
+            .await
+            .unwrap_err();
+            assert!(cli_err.contains("unknown agent"), "{cli_err}");
+            let cli_ok = add_at(
+                host.clone(),
+                folder.path().into(),
+                parsed(json!({ "title": "CLI ok", "assigned_to": "  Kai  " })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(cli_ok, "Created api#3 in todo: CLI ok");
+            assert_eq!(host.store().unwrap().find_task("api#3").unwrap().assigned_to.as_deref(), Some("kai"));
+
+            // Joined kanzo add rejects invalid assigned_to via host.
+            let joined_err = add_at(
+                guest.clone(),
+                folder.path().into(),
+                parsed(json!({ "title": "Joined bad", "assigned_to": "khaii" })),
+            )
+            .await
+            .unwrap_err();
+            assert!(joined_err.contains("unknown agent"), "{joined_err}");
+
+            // Joined MCP update_task rejects invalid assigned_to and keeps api#1 intact.
+            let mut remote = Agent::start(guest, folder.path());
+            let remote_err = remote
+                .send(call_message(
+                    "update_task",
+                    json!({ "id": task.key(), "assigned_to": "orion" }),
+                    stateless(Some("khai")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(remote_err["result"]["isError"], true, "{remote_err}");
+            assert!(text(&remote_err).contains("unknown agent"), "{remote_err}");
+            assert_eq!(host.store().unwrap().get_task(task.id).unwrap().assigned_to, None);
+        });
+    }
+
+    #[test]
+    fn mcp_and_cli_fanout_and_dedup() {
+        block_on(async {
+            let (dir, host) = {
+                let tmp = tempfile::tempdir().unwrap();
+                let h = Home::open(tmp.path().to_path_buf()).unwrap();
+                (tmp, h)
+            };
+            let folder = tempfile::tempdir().unwrap();
+            let s = host.store().unwrap();
+            let p = s.create_project("api", "", None).unwrap();
+            s.link_repo("api", &folder.path().display().to_string()).unwrap();
+            let _keep_dir = dir;
+
+            let mut agent = Agent::start(host.clone(), folder.path());
+            let router = Kanzo::tools();
+            let create = router.map.values().find(|r| r.attr.name == "create_task").unwrap();
+            assert_eq!(create.attr.input_schema["properties"]["assigned_to"]["type"], "string");
+            assert_eq!(create.attr.input_schema["properties"]["assign_many"]["type"], "array");
+
+            // Unknown agent in assign_many rejects the whole call.
+            let bad = agent
+                .send(call_message(
+                    "create_task",
+                    json!({ "title": "Bad", "project": "api", "assign_many": ["lens", "orion"] }),
+                    stateless(Some("khai")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(bad["result"]["isError"], true, "{bad}");
+            assert!(text(&bad).contains("unknown agent"), "{bad}");
+            assert!(host.store().unwrap().list_tasks(Some(p.id), None).unwrap().is_empty());
+
+            // Fan-out create returns parent and subtask keys.
+            let ok = agent
+                .send(call_message(
+                    "create_task",
+                    json!({
+                        "title": "Review spec",
+                        "project": "api",
+                        "description": "Read doc",
+                        "priority": "P1",
+                        "assign_many": ["lens", "forge", "kai"]
+                    }),
+                    stateless(Some("khai")),
+                ))
+                .await
+                .unwrap();
+            assert_ne!(ok["result"]["isError"], true, "{ok}");
+            let reply = text(&ok);
+            assert!(reply.contains("api#1") && reply.contains("Subtasks (3):"), "{reply}");
+            assert!(reply.contains("api#2 (lens)") && reply.contains("api#3 (forge)") && reply.contains("api#4 (kai)"));
+
+            // get_task shows Subtasks on parent and Parent on child.
+            let parent_view = agent
+                .send(call_message("get_task", json!({ "id": "api#1" }), stateless(Some("khai"))))
+                .await
+                .unwrap();
+            assert!(text(&parent_view).contains("Subtasks (0/3 done):"), "{parent_view}");
+            let child_view = agent
+                .send(call_message("get_task", json!({ "id": "api#2" }), stateless(Some("lens"))))
+                .await
+                .unwrap();
+            assert!(text(&child_view).contains("Parent: api#1"), "{child_view}");
+
+            // update_task with duplicate + new agent creates only the missing one.
+            let upd = agent
+                .send(call_message(
+                    "update_task",
+                    json!({ "id": "api#1", "assign_many": ["lens", "kai", "nexus"] }),
+                    stateless(Some("khai")),
+                ))
+                .await
+                .unwrap();
+            assert_ne!(upd["result"]["isError"], true, "{upd}");
+            assert!(text(&upd).contains("Subtasks (4, 1 new):"), "{upd}");
+
+            // CLI kanzo add --assign-many works locally.
+            let cli_out = add_at(
+                host.clone(),
+                folder.path().into(),
+                parsed(json!({ "title": "CLI fanout", "project": "api", "assign_many": ["khai", "ember"] })),
+            )
+            .await
+            .unwrap();
+            assert!(cli_out.contains("Subtasks (2):") && cli_out.contains("khai") && cli_out.contains("ember"), "{cli_out}");
+        });
     }
 }

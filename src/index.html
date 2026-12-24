@@ -359,11 +359,28 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .panel .title-input { font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
 .props { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; align-items: center; color: var(--muted); }
 .props select { width: auto; padding: 4px 30px 4px 12px; border-radius: 99px; text-transform: capitalize; }
+#p-assigned { text-transform: none; max-width: 100%; }
+#p-parent-row, #p-children-row { display: contents; }
+#p-parent-row[hidden], #p-children-row[hidden] { display: none; }
+.assign-many { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.assign-many > summary { cursor: pointer; user-select: none; color: var(--muted); display: inline-block; padding: 2px 0; }
+.assign-many > summary:hover { color: var(--text); }
+.assign-list { display: grid; grid-template-columns: 1fr; gap: 4px; margin: 6px 0; padding: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--field); max-height: 220px; overflow-y: auto; }
+.assign-item { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; text-transform: none; }
+.assign-item input:disabled + span { color: var(--muted); }
+.assign-apply { padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--hover); color: var(--text); font-size: 12px; width: auto; }
+.assign-apply:hover { background: var(--active); }
+.links-col { display: flex; flex-direction: column; gap: 4px; }
+.warn-text { color: var(--danger); font-size: 12px; }
+.child-meta { color: var(--faint); font-size: 11px; margin-left: 4px; }
+.subtasks-chip, .parent-chip { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); background: var(--hover); padding: 1px 6px; border-radius: 99px; }
+.subtasks-chip.missing { color: var(--danger); background: var(--danger-bg); }
 .props span { color: var(--text); }
 .props > [data-prop] { display: contents; }
 [data-hide~="description"] .desc, [data-hide~="description"] [data-prop="description"],
 [data-hide~="tags"] [data-prop="tags"], [data-hide~="url"] [data-prop="url"],
 [data-hide~="priority"] .prio, [data-hide~="priority"] [data-prop="priority"],
+[data-hide~="assigned"] [data-prop="assigned"],
 [data-hide~="human"] .human-mark, [data-hide~="human"] [data-prop="human"],
 [data-hide~="waiting"] .waits, [data-hide~="waiting"] [data-prop="waiting"],
 [data-hide~="created"] [data-prop="created"],
@@ -647,6 +664,10 @@ html:not(.ready) aside { visibility: hidden; }
     <div class="props">
       Status <span><select class="field" id="p-status"></select></span>
       <div data-prop="priority">Priority <span><select class="field" id="p-priority"><option value="">No priority</option><option>P0</option><option>P1</option><option>P2</option><option>P3</option></select></span></div>
+      <div data-prop="assigned">Assigned to <span><select class="field" id="p-assigned"><option value="">Anyone (shared)</option></select><span id="p-assigned-parent-note" class="hint" hidden></span><details class="assign-many" id="p-assign-many" hidden><summary id="p-assign-many-summary">Assign multiple…</summary><div class="assign-list" id="p-assign-list"></div><button type="button" class="ghost assign-apply" id="p-assign-apply">Apply</button></details></span></div>
+      <div data-prop="from">From <span id="p-from"></span></div>
+      <div id="p-parent-row" hidden>Parent <span class="links" id="p-parent"></span></div>
+      <div id="p-children-row" hidden>Subtasks <span class="links-col"><span class="links" id="p-children"></span><span class="hint warn-text" id="p-children-missing" hidden></span></span></div>
       <div data-prop="tags">Tags <span><input class="inline" id="p-tags" placeholder="Add tags, like bug, ui" autocomplete="off" spellcheck="false"></span></div>
       <div data-prop="url">URL <span><input class="inline" id="p-url" type="url" placeholder="Add a link, like a pull request" autocomplete="off" spellcheck="false"></span></div>
       <div data-prop="human">Human <span class="human-field"><label class="switch"><input type="checkbox" id="p-human" aria-label="Human task"><span></span></label><span class="hint">Agents skip it</span></span></div>

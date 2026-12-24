@@ -12,3 +12,7 @@ LIBSQLITE3_FLAGS = """\
 # release crashed with "Illegal instruction" on CPUs without AVX2, like Intel Celerons
 # and Atoms. Rust already builds for plain x86-64; this does the same for C.
 CFLAGS_x86_64_unknown_linux_musl = "-march=x86-64"
+
+[target.x86_64-pc-windows-gnu]
+linker = "/home/hermesuser/data-ops/khai/tmp/mingw/root/usr/bin/x86_64-w64-mingw32-gcc-posix"
+ar = "/home/hermesuser/data-ops/khai/tmp/mingw/root/usr/bin/x86_64-w64-mingw32-ar"

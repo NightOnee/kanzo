@@ -51,12 +51,28 @@ struct TaskOut {
     priority: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     escalated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assigned_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<i64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    children_total: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    children_done: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    missing_children: i64,
     waits_on: Vec<String>,
     images: Vec<String>,
     status: String,
     created_at: String,
     updated_at: String,
     comments: Vec<Comment>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 impl TaskOut {
@@ -71,6 +87,12 @@ impl TaskOut {
             human: task.human,
             priority: task.priority.map(|p| format!("P{p}")),
             escalated: task.escalated,
+            created_by: task.created_by,
+            assigned_to: task.assigned_to,
+            parent_id: task.parent_id,
+            children_total: task.children_total,
+            children_done: task.children_done,
+            missing_children: task.missing_children,
             waits_on,
             images,
             status: task.status,
@@ -166,6 +188,18 @@ fn markdown(board: &Board) -> String {
                 }
                 if t.escalated {
                     md.push_str("Escalated to the user.\n");
+                }
+                if let Some(from) = &t.created_by {
+                    let _ = writeln!(md, "From: {from}.");
+                }
+                if let Some(to) = &t.assigned_to {
+                    let _ = writeln!(md, "Assigned to: {to}.");
+                }
+                if let Some(pid) = t.parent_id {
+                    let _ = writeln!(md, "Parent: #{pid}.");
+                }
+                if t.children_total > 0 || t.missing_children > 0 {
+                    let _ = writeln!(md, "Subtasks: {}/{} done.", t.children_done, t.children_total);
                 }
                 if !t.tags.is_empty() {
                     let _ = writeln!(md, "Tags: {}.", t.tags.join(", "));
@@ -317,5 +351,33 @@ mod tests {
                 assert_eq!(found, keys, "{project}");
             }
         }
+    }
+
+    #[test]
+    fn exports_created_by_and_assigned_to_only_when_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        let store = home.store().unwrap();
+        let api = store.create_project("api", "API", None).unwrap();
+        let patch = store::TaskPatch {
+            created_by: Some("khai".into()),
+            assigned_to: Some("lens".into()),
+            ..Default::default()
+        };
+        store.create_task_in(api.id, "Assigned task", patch).unwrap();
+        store.create_task(api.id, "Unassigned task", "").unwrap();
+
+        let board = collect(&store, None, Path::new("/k/images")).unwrap();
+        let md = markdown(&board);
+        assert!(md.contains("From: khai.\nAssigned to: lens.\n"), "{md}");
+        assert_eq!(md.matches("From:").count(), 1, "{md}");
+        assert_eq!(md.matches("Assigned to:").count(), 1, "{md}");
+
+        let json: serde_json::Value = serde_json::to_value(&board).unwrap();
+        let tasks = &json["projects"][0]["tasks"];
+        assert_eq!(tasks[0]["created_by"], "khai");
+        assert_eq!(tasks[0]["assigned_to"], "lens");
+        assert!(tasks[1].get("created_by").is_none(), "{json}");
+        assert!(tasks[1].get("assigned_to").is_none(), "{json}");
     }
 }

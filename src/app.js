@@ -1078,6 +1078,18 @@ function waitChip(t) {
   return t.waiting_on ? el("span", { class: "waits" }, icon("waits"), `Waits on ${t.waiting_on.map((id) => `#${id}`).join(", ")}`) : null;
 }
 
+function subtasksChip(t) {
+  if (!t.children_total && !t.missing_children) return null;
+  const label = t.missing_children
+    ? tr("{0}/{1} done · {2} missing", t.children_done || 0, t.children_total || 0, t.missing_children)
+    : tr("{0}/{1} subtasks", t.children_done || 0, t.children_total || 0);
+  return el("span", { class: "subtasks-chip" + (t.missing_children ? " missing" : "") }, label);
+}
+
+function parentChip(t) {
+  return t.parent_id ? el("span", { class: "parent-chip" }, tr("Parent #{0}", t.parent_id)) : null;
+}
+
 // A board on an older version sends no hidden_properties.
 function isPropertyHidden(property) {
   return (state.board?.hidden_properties || []).includes(property);
@@ -1224,7 +1236,7 @@ function card(t, showProject, row) {
       el("span", { class: "num", title: tr("Copy {0}", key(t)), onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
         showProject ? el("span", { class: "dot", style: `background:${projectColor(t.project)}` }) : null, `#${t.id}`)),
     row ? null : escalated,
-    ...summary(t, takenChip(t), waitChip(t), urlChip(t)).slice(row ? 1 : 0));
+    ...summary(t, takenChip(t), waitChip(t), urlChip(t), subtasksChip(t), parentChip(t)).slice(row ? 1 : 0));
   node.addEventListener("dragstart", (e) => {
     state.dragging = t.id;
     e.dataTransfer.effectAllowed = "move";
@@ -1463,7 +1475,7 @@ async function refreshTask() {
   // Another task may have taken the panel meanwhile.
   if (state.task !== id) return;
   // A board on an older version sends neither list.
-  const { task, comments, images, waits_on = [], blocks = [] } = data;
+  const { task, comments, images, waits_on = [], blocks = [], parent = null, children = [] } = data;
   panelTask = task;
   panelWaits = waits_on.map(key).join(", ");
   $("#p-key").textContent = key(task);
@@ -1481,6 +1493,62 @@ async function refreshTask() {
   status.value = task.status;
   $("#p-human").checked = task.human;
   $("#p-priority").value = priorityLabel(task);
+  const assigned = $("#p-assigned");
+  const agents = (state.board && state.board.agents) || [];
+  const current = task.assigned_to || "";
+  const extra = current && !agents.some((a) => a.id === current) ? current : "";
+  const sig = JSON.stringify([agents, extra]);
+  if (assigned.dataset.sig !== sig) {
+    assigned.replaceChildren(
+      el("option", { value: "" }, tr("Anyone (shared)")),
+      ...agents.map((a) => el("option", { value: a.id }, a.label)),
+    );
+    if (extra) assigned.append(el("option", { value: extra }, tr("{0} (unknown)", extra)));
+    assigned.dataset.sig = sig;
+  }
+  assigned.value = current;
+  const isParent = children.length > 0 || (task.missing_children || 0) > 0;
+  assigned.hidden = isParent;
+  const parentNote = $("#p-assigned-parent-note");
+  parentNote.hidden = !isParent;
+  if (isParent) {
+    parentNote.textContent = tr("Fan-out parent ({0}/{1} done)", task.children_done || 0, task.children_total || 0);
+  }
+  const canFanout = !parent && (task.status === "todo" || isParent) && agents.length > 0;
+  const assignMany = $("#p-assign-many");
+  assignMany.hidden = !canFanout;
+  if (canFanout) {
+    const existingAgents = children.map((c) => (c.assigned_to || "").toLowerCase()).filter(Boolean);
+    const listSig = JSON.stringify([task.id, agents.map((a) => a.id), existingAgents, isParent]);
+    const listEl = $("#p-assign-list");
+    if (listEl.dataset.sig !== listSig) {
+      listEl.replaceChildren(...agents.map((a) => {
+        const locked = existingAgents.includes(a.id.toLowerCase());
+        return el("label", { class: "assign-item" },
+          el("input", { type: "checkbox", value: a.id, checked: locked ? "" : null, disabled: locked ? "" : null }),
+          el("span", {}, a.label));
+      }));
+      listEl.dataset.sig = listSig;
+    }
+    $("#p-assign-many-summary").textContent = isParent ? tr("Add agents…") : tr("Assign multiple…");
+    updateAssignApplyLabel();
+  }
+  $("#p-from").textContent = task.created_by ? `${task.created_by}` : "—";
+  $("#p-parent-row").hidden = !parent;
+  $("#p-parent").replaceChildren(...(parent ? [taskLink(parent)] : []));
+  $("#p-children-row").hidden = !isParent;
+  $("#p-children").replaceChildren(...children.map((c) => {
+    const who = c.assigned_to ? `${c.assigned_to} · ` : "";
+    return el("button", { type: "button", class: "tag", title: key(c), onclick: () => pick(c) },
+      statusIcon(c.status),
+      el("span", {}, c.title),
+      el("span", { class: "child-meta" }, `${who}${tr(c.status)}`));
+  }));
+  const missingEl = $("#p-children-missing");
+  missingEl.hidden = !(task.missing_children > 0);
+  if (task.missing_children > 0) {
+    missingEl.textContent = tr("{0} deleted subtask missing — will not auto-complete", task.missing_children);
+  }
   $("#p-waits-links").replaceChildren(...waits_on.map(taskLink));
   $("#p-blocks").replaceChildren(...blocks.map(taskLink));
   $("#p-blocks-row").hidden = !blocks.length;
@@ -1681,6 +1749,42 @@ $("#p-desc-view").addEventListener("focus", editDesc);
 
 $("#p-status").addEventListener("change", (e) => patchTask({ status: e.target.value }));
 $("#p-priority").addEventListener("change", (e) => patchTask({ priority: e.target.value }));
+$("#p-assigned").addEventListener("change", (e) => patchTask({ assigned_to: e.target.value }));
+function checkedAssignAgents() {
+  return [...document.querySelectorAll("#p-assign-list input[type=checkbox]:checked")].map((i) => i.value);
+}
+function updateAssignApplyLabel() {
+  const checked = checkedAssignAgents();
+  const btn = $("#p-assign-apply");
+  if (!btn) return;
+  if (checked.length === 0) btn.textContent = tr("Set shared (0)");
+  else if (checked.length === 1) btn.textContent = tr("Assign to {0}", checked[0]);
+  else btn.textContent = tr("Assign to {0} agents", checked.length);
+}
+$("#p-assign-list").addEventListener("change", updateAssignApplyLabel);
+$("#p-assign-apply").addEventListener("click", async () => {
+  if (!panelTask) return;
+  const checked = checkedAssignAgents();
+  const fields = {};
+  const titleVal = $("#p-title").value.trim();
+  if (titleVal && titleVal !== panelTask.title) fields.title = titleVal;
+  const descVal = $("#p-desc").value;
+  if (descVal.trim() !== panelTask.description) fields.description = descVal;
+  const tagsVal = cleanTags($("#p-tags").value).join(",");
+  if (tagsVal !== panelTask.tags.join(",")) fields.tags = tagsVal;
+  const urlVal = $("#p-url").value.trim();
+  if (urlVal !== (panelTask.url || "")) fields.url = urlVal;
+  const isParent = (panelTask.children_total || 0) > 0 || (panelTask.missing_children || 0) > 0;
+  if (!isParent && checked.length === 0) {
+    fields.assigned_to = "";
+  } else if (!isParent && checked.length === 1) {
+    fields.assigned_to = checked[0];
+  } else {
+    fields.assign_many = checked;
+  }
+  await patchTask(fields);
+  $("#p-assign-many").open = false;
+});
 $("#p-human").addEventListener("change", (e) => patchTask({ human: e.target.checked }));
 
 let pending = [];
@@ -2395,7 +2499,7 @@ $("#settings-events-kept").addEventListener("change", async (e) => {
     loadBoard();
   } catch (err) { e.target.value = state.board?.events_kept ?? 1000; toast(err.message); }
 });
-$('.settings-pane[data-section="board"]').append(...["Description", "Priority", "Tags", "URL", "Human", "Waiting", "Created", "Updated", "Comments", "Images"].map((name) => {
+$('.settings-pane[data-section="board"]').append(...["Description", "Priority", "Assigned", "Tags", "URL", "Human", "Waiting", "Created", "Updated", "Comments", "Images"].map((name) => {
   const property = name.toLowerCase();
   return el("label", { class: "setting" }, el("span", { class: "text" }, tr(name)),
     el("span", { class: "switch" },

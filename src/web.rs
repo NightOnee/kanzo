@@ -37,7 +37,19 @@ const MANIFEST: &str = r##"{"name":"Kanzo","start_url":"./","display":"standalon
 const CSP: &str = "default-src 'none'; script-src 'self' 'sha256-qbmIwOLWfXjTJcvp/pTTPC8bx25itrEad7276b6Vh5A='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-pub async fn serve(home: Home, open: bool) -> Result<()> {
+pub async fn serve(mut home: Home, open: bool) -> Result<()> {
+    if let Ok(raw) = std::env::var("KANZO_DOING_STALE_MINUTES") {
+        match crate::store::parse_doing_stale_override(Some(&raw)) {
+            Ok(Some(minutes)) => home.config.doing_stale_minutes = minutes,
+            Ok(None) => {}
+            Err(_) => {
+                eprintln!(
+                    "kanzo: ignoring invalid KANZO_DOING_STALE_MINUTES={raw:?}; using {} minutes",
+                    home.config.doing_stale_minutes
+                );
+            }
+        }
+    }
     let port = home.config.port;
     let guard = Arc::new(Guard::new(port, home.config.listen, Net::load(&home), home.config.hosts.clone()));
     let url = format!("http://localhost:{port}");
@@ -632,6 +644,7 @@ struct BoardQuery {
 
 #[derive(Serialize)]
 struct Board {
+    agents: &'static [store::Agent],
     changes: String,
     closed_hidden: usize,
     done_hidden: usize,
@@ -657,6 +670,7 @@ async fn board(State(home): Shared, Query(q): Query<BoardQuery>) -> Response {
             tasks.retain(|t| found.contains(&t.id));
         }
         Ok(Board {
+            agents: store::AGENTS,
             changes: change_token(h, s)?,
             closed_hidden,
             done_hidden,
@@ -755,13 +769,72 @@ struct NewTask {
     title: String,
     description: Option<String>,
     status: Option<String>,
+    tags: Option<String>,
+    url: Option<String>,
+    priority: Option<String>,
+    human: Option<bool>,
+    waits_on: Option<String>,
+    assigned_to: Option<String>,
+    assign_many: Option<Vec<String>>,
+    parent: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TaskCreated {
+    #[serde(flatten)]
+    task: store::Task,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<store::Task>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    created: Vec<store::Task>,
+}
+
+fn resolve_parent_arg(s: &store::Store, raw: Option<&str>) -> store::Result<Option<Option<i64>>> {
+    match raw {
+        None => Ok(None),
+        Some(text) if text.trim().is_empty() => Ok(Some(None)),
+        Some(text) => Ok(Some(Some(s.find_task(text)?.id))),
+    }
 }
 
 async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
     with_store(home, move |_, s| {
         let project = s.find_project(&t.project)?;
-        let patch = TaskPatch { description: t.description, status: t.status, ..Default::default() };
-        s.create_task_in(project.id, &t.title, patch)
+        let parent_id = resolve_parent_arg(s, t.parent.as_deref())?;
+        if let Some(many) = t.assign_many {
+            if t.assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
+            }
+            let patch = TaskPatch {
+                description: t.description,
+                status: t.status,
+                tags: t.tags,
+                url: t.url,
+                priority: t.priority,
+                human: t.human,
+                waits_on: t.waits_on,
+                created_by: Some("user".into()),
+                parent_id,
+                ..Default::default()
+            };
+            let res = s.create_task_fanout(project.id, &t.title, patch, &many)?;
+            return Ok(TaskCreated { task: res.parent, children: res.children, created: res.created });
+        }
+        let patch = TaskPatch {
+            description: t.description,
+            status: t.status,
+            tags: t.tags,
+            url: t.url,
+            priority: t.priority,
+            human: t.human,
+            waits_on: t.waits_on,
+            created_by: Some("user".into()),
+            assigned_to: t.assigned_to,
+            parent_id,
+            ..Default::default()
+        };
+        let task = s.create_task_in(project.id, &t.title, patch)?;
+        Ok(TaskCreated { task, children: Vec::new(), created: Vec::new() })
     })
     .await
 }
@@ -788,19 +861,26 @@ async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Respon
 #[derive(Serialize)]
 struct TaskReply {
     blocks: Vec<store::TaskLink>,
+    children: Vec<store::TaskLink>,
     comments: Vec<store::Comment>,
     images: Vec<store::Image>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<store::TaskLink>,
     task: store::Task,
     waits_on: Vec<store::TaskLink>,
 }
 
 async fn get_task(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |_, s| {
+        let task = s.get_task(id)?;
+        let parent = task.parent_id.map(|pid| s.parent_link(pid)).transpose()?.flatten();
         Ok(TaskReply {
             blocks: s.task_links(id, true)?,
+            children: s.child_links(id)?,
             comments: s.list_comments(id)?,
             images: s.list_images(id)?,
-            task: s.get_task(id)?,
+            parent,
+            task,
             waits_on: s.task_links(id, false)?,
         })
     })
@@ -818,12 +898,43 @@ struct Patch {
     priority: Option<String>,
     url: Option<String>,
     waits_on: Option<String>,
+    assigned_to: Option<String>,
+    assign_many: Option<Vec<String>>,
+    parent: Option<String>,
 }
 
 async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Patch>) -> Response {
     with_store(home, move |_, s| {
         let project_id = p.project.map(|slug| s.find_project(&slug)).transpose()?.map(|p| p.id);
-        s.update_task(
+        let parent_id = resolve_parent_arg(s, p.parent.as_deref())?;
+        if let Some(many) = p.assign_many {
+            if p.assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
+            }
+            let res = s.update_task_fanout(
+                id,
+                TaskPatch {
+                    title: p.title,
+                    description: p.description,
+                    status: p.status,
+                    project_id,
+                    tags: p.tags,
+                    human: p.human,
+                    priority: p.priority,
+                    url: p.url,
+                    waits_on: p.waits_on,
+                    escalated: None,
+                    taken_by: None,
+                    created_by: None,
+                    assigned_to: None,
+                    parent_id,
+                },
+                &many,
+                None,
+            )?;
+            return Ok(TaskCreated { task: res.parent, children: res.children, created: res.created });
+        }
+        let task = s.update_task(
             id,
             TaskPatch {
                 title: p.title,
@@ -837,8 +948,12 @@ async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Pat
                 waits_on: p.waits_on,
                 escalated: None,
                 taken_by: None,
+                created_by: None,
+                assigned_to: p.assigned_to,
+                parent_id,
             },
-        )
+        )?;
+        Ok(TaskCreated { task, children: Vec::new(), created: Vec::new() })
     })
     .await
 }
@@ -1668,6 +1783,103 @@ mod tests {
     }
 
     #[test]
+    fn panel_exposes_assigned_and_from_and_toggles_assigned_property() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = test_home(&tmp);
+            home.store().unwrap().create_project("api", "", None).unwrap();
+            let port = serve_board(&home, Net::Private).await;
+
+            let (code, html) = get(port, "/").await;
+            assert_eq!(code, 200);
+            for needle in [
+                r#"<select class="field" id="p-assigned">"#,
+                r#"Anyone (shared)"#,
+                r#"id="p-from""#,
+                r#"data-prop="assigned""#,
+                r#"data-prop="from""#,
+                r#"[data-hide~="assigned"] [data-prop="assigned"]"#,
+                r#"#p-assigned { text-transform: none; max-width: 100%; }"#,
+            ] {
+                assert!(html.contains(needle), "missing {needle} in /");
+            }
+
+            let (code, js) = get(port, "/app.js").await;
+            assert_eq!(code, 200);
+            for needle in [
+                r#"#p-assigned"#,
+                r#"#p-from"#,
+                r#""Assigned""#,
+                r#"patchTask({ assigned_to: e.target.value })"#,
+                r#"state.board.agents"#,
+                r#"{0} (unknown)"#,
+            ] {
+                assert!(js.contains(needle), "missing {needle} in /app.js");
+            }
+
+            let (_, board) = get_from(&home, "/api/board").await;
+            let agents = board["agents"].as_array().expect("board.agents array");
+            let ids: Vec<&str> = agents.iter().map(|a| a["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, vec!["forge", "khai", "lens", "kai", "nexus", "ember"]);
+            assert!(agents.iter().any(|a| a["id"] == "lens" && a["label"] == "lens — Lens (Hermes, VPS)"));
+
+            let post = "POST /api/tasks HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            for bad in ["khaii", "orion", "an", "minh", "phong"] {
+                let body = format!(r#"{{"project":"api","title":"bad","assigned_to":"{bad}"}}"#);
+                assert_eq!(status(&home, Net::Private, &[], None, post, &body).await, "400", "bad={bad}");
+            }
+            assert!(home.store().unwrap().list_tasks(None, None).unwrap().is_empty());
+
+            assert_eq!(
+                status(
+                    &home,
+                    Net::Private,
+                    &[],
+                    None,
+                    post,
+                    r#"{"project":"api","title":"t1","assigned_to":"  LENS  "}"#
+                )
+                .await,
+                "200"
+            );
+            let (_, created) = get_from(&home, "/api/tasks/1").await;
+            assert_eq!(created["task"]["assigned_to"], "lens");
+            assert_eq!(created["task"]["created_by"], "user");
+
+            let patch_task = "PATCH /api/tasks/1 HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
+                status(&home, Net::Private, &[], None, patch_task, r#"{"title":"nope","assigned_to":"khaii"}"#).await,
+                "400"
+            );
+            let (_, unchanged) = get_from(&home, "/api/tasks/1").await;
+            assert_eq!(unchanged["task"]["title"], "t1");
+            assert_eq!(unchanged["task"]["assigned_to"], "lens");
+
+            assert_eq!(status(&home, Net::Private, &[], None, patch_task, r#"{"assigned_to":""}"#).await, "200");
+            let (_, cleared) = get_from(&home, "/api/tasks/1").await;
+            assert!(cleared["task"].get("assigned_to").is_none(), "expected assigned_to cleared: {cleared}");
+
+            let patch_settings = "PATCH /api/settings HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
+                status(&home, Net::Private, &[], None, patch_settings, r#"{"property":"assigned","visible":false}"#)
+                    .await,
+                "200"
+            );
+            let (_, board) = get_from(&home, "/api/board").await;
+            assert_eq!(board["hidden_properties"], json!(["assigned"]));
+
+            assert_eq!(
+                status(&home, Net::Private, &[], None, patch_settings, r#"{"property":"assigned","visible":true}"#)
+                    .await,
+                "200"
+            );
+            let (_, board) = get_from(&home, "/api/board").await;
+            assert_eq!(board["hidden_properties"], json!([]));
+        });
+    }
+
+    #[test]
     fn shutdown_answers_a_waiting_reader() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -1949,5 +2161,130 @@ mod tests {
             assert!(!proxied.allows(bad), "{bad}");
         }
         assert!(proxied.listed("board.example.ts.net:443") && !proxied.listed("localhost:4242"));
+    }
+
+    #[test]
+    fn fanout_web_api_and_panel_ui() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = test_home(&tmp);
+            home.store().unwrap().create_project("api", "", None).unwrap();
+            let port = serve_board(&home, Net::Private).await;
+
+            let (code, html) = get(port, "/").await;
+            assert_eq!(code, 200);
+            for needle in [
+                r#"id="p-assign-many""#,
+                r#"id="p-assign-list""#,
+                r#"id="p-assign-apply""#,
+                r#"id="p-parent-row""#,
+                r#"id="p-children-row""#,
+            ] {
+                assert!(html.contains(needle), "missing {needle} in /");
+            }
+            let (code, js) = get(port, "/app.js").await;
+            assert_eq!(code, 200);
+            for needle in ["assign_many", "subtasksChip", "parentChip", "#p-children"] {
+                assert!(js.contains(needle), "missing {needle} in /app.js");
+            }
+
+            let post = "POST /api/tasks HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
+                status(
+                    &home,
+                    Net::Private,
+                    &[],
+                    None,
+                    post,
+                    r#"{"project":"api","title":"bad","assign_many":["lens","khaii"]}"#
+                )
+                .await,
+                "400"
+            );
+            assert!(home.store().unwrap().list_tasks(None, None).unwrap().is_empty());
+
+            let req = NewTask {
+                project: "api".into(),
+                title: "Parallel work".into(),
+                description: Some("Do X".into()),
+                status: None,
+                tags: Some("ops".into()),
+                url: None,
+                priority: Some("P1".into()),
+                human: None,
+                waits_on: None,
+                assigned_to: None,
+                assign_many: Some(vec!["lens".into(), "forge".into(), "kai".into()]),
+                parent: None,
+            };
+            let res = create_task(State(Arc::new(home.clone())), Json(req)).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+            let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let pid = created["id"].as_i64().unwrap();
+            let children = created["children"].as_array().unwrap();
+            assert_eq!(children.len(), 3);
+            assert_eq!(created["status"], "todo");
+
+            let (_, detail) = get_from(&home, &format!("/api/tasks/{pid}")).await;
+            assert_eq!(detail["children"].as_array().unwrap().len(), 3);
+            assert_eq!(detail["children"][0]["assigned_to"], "lens");
+
+            let c0 = children[0]["id"].as_i64().unwrap();
+            let c1 = children[1]["id"].as_i64().unwrap();
+            let c2 = children[2]["id"].as_i64().unwrap();
+            let (_, child_detail) = get_from(&home, &format!("/api/tasks/{c0}")).await;
+            assert_eq!(child_detail["parent"]["id"], pid);
+
+            // Duplicate assign_many adds 0 children; single assigned_to on parent is rejected.
+            let patch_parent = format!("PATCH /api/tasks/{pid} HTTP/1.0\r\nHost: 127.0.0.1:PORT");
+            assert_eq!(
+                status(&home, Net::Private, &[], None, &patch_parent, r#"{"assign_many":["lens","forge"]}"#).await,
+                "200"
+            );
+            assert_eq!(home.store().unwrap().child_links(pid).unwrap().len(), 3);
+            assert_eq!(
+                status(&home, Net::Private, &[], None, &patch_parent, r#"{"assigned_to":"lens"}"#).await,
+                "400"
+            );
+
+            // Sync lifecycle: c0 doing -> parent doing; c0/c1 done + c2 review -> still doing; c2 done -> parent done.
+            status(
+                &home,
+                Net::Private,
+                &[],
+                None,
+                &format!("PATCH /api/tasks/{c0} HTTP/1.0\r\nHost: 127.0.0.1:PORT"),
+                r#"{"status":"doing"}"#,
+            )
+            .await;
+            assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "doing");
+
+            for (cid, st) in [(c0, "done"), (c1, "done"), (c2, "review")] {
+                let b = format!(r#"{{"status":"{st}"}}"#);
+                status(
+                    &home,
+                    Net::Private,
+                    &[],
+                    None,
+                    &format!("PATCH /api/tasks/{cid} HTTP/1.0\r\nHost: 127.0.0.1:PORT"),
+                    &b,
+                )
+                .await;
+            }
+            assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "doing");
+
+            status(
+                &home,
+                Net::Private,
+                &[],
+                None,
+                &format!("PATCH /api/tasks/{c2} HTTP/1.0\r\nHost: 127.0.0.1:PORT"),
+                r#"{"status":"done"}"#,
+            )
+            .await;
+            assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "done");
+        });
     }
 }

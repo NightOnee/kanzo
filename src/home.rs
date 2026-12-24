@@ -35,6 +35,10 @@ mcp_http = true
 # The editor that file:/// links in tasks open in, as a full path. Without it,
 # macOS uses your default text editor, and other systems can't open them.
 # editor = "/usr/local/bin/cursor"
+
+# Minutes before a task in doing is returned to todo when next_task or
+# release_stale runs. 0 turns automatic return off.
+# doing_stale_minutes = 30
 "#;
 
 const GITIGNORE: &str = "\
@@ -65,6 +69,7 @@ pub struct Config {
     pub mcp_http: bool,
     pub editor: Option<PathBuf>,
     pub hosts: Vec<String>,
+    pub doing_stale_minutes: u64,
 }
 
 impl Default for Config {
@@ -76,6 +81,7 @@ impl Default for Config {
             mcp_http: true,
             editor: None,
             hosts: Vec::new(),
+            doing_stale_minutes: store::DEFAULT_DOING_STALE_MINUTES as u64,
         }
     }
 }
@@ -121,6 +127,34 @@ impl Home {
         Ok(home)
     }
 
+    /// Open an existing local Kanzo data folder without creating files, folders, locks, or running migrations.
+    pub fn open_existing(dir: PathBuf) -> Result<Self> {
+        if !dir.is_dir() {
+            bail!("no Kanzo data folder at {}; check --home or run kanzo init first", dir.display());
+        }
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let config_path = dir.join("config.toml");
+        let config = if config_path.is_file() {
+            let text =
+                fs::read_to_string(&config_path).with_context(|| format!("cannot read {}", config_path.display()))?;
+            toml::from_str(&text).with_context(|| format!("{} is not valid", config_path.display()))?
+        } else {
+            Config::default()
+        };
+        let home = Self { dir, config };
+        if let crate::share::Net::Joined(host) = crate::share::Net::load(&home) {
+            bail!("This computer uses the board at {host}: run kanzo watch on that computer, or kanzo leave first.");
+        }
+        if !home.db_path().is_file() {
+            bail!("no Kanzo database at {}; check --home or start the board first", home.db_path().display());
+        }
+        Ok(home)
+    }
+
+    pub fn doing_stale_minutes(&self) -> i64 {
+        i64::try_from(self.config.doing_stale_minutes).unwrap_or(i64::MAX)
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.dir.join("kanzo.db")
     }
@@ -158,7 +192,9 @@ impl Home {
     /// Callers keep it for one operation only, so a database replaced by `kanzo sync`
     /// is picked up on the next one. The shared lock lets sync wait for it to finish.
     pub fn store(&self) -> store::Result<Store> {
-        Store::open(&self.db_path(), self.lock_shared()?)
+        let mut store = Store::open(&self.db_path(), self.lock_shared()?)?;
+        store.set_doing_stale_minutes(self.doing_stale_minutes());
+        Ok(store)
     }
 
     fn lock_shared(&self) -> store::Result<Option<File>> {
@@ -420,5 +456,51 @@ mod tests {
         #[cfg(unix)]
         assert!(unsupported(&io::Error::from_raw_os_error(libc::ENOLCK)));
         assert!(!unsupported(&io::Error::from(io::ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    fn doing_stale_minutes_reads_from_config_and_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(home.config.doing_stale_minutes, store::DEFAULT_DOING_STALE_MINUTES as u64);
+        assert_eq!(home.doing_stale_minutes(), store::DEFAULT_DOING_STALE_MINUTES);
+
+        fs::write(tmp.path().join("config.toml"), "doing_stale_minutes = 0\n").unwrap();
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(home.config.doing_stale_minutes, 0);
+        assert_eq!(home.doing_stale_minutes(), 0);
+
+        fs::write(tmp.path().join("config.toml"), "doing_stale_minutes = 45\n").unwrap();
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(home.config.doing_stale_minutes, 45);
+        assert_eq!(home.doing_stale_minutes(), 45);
+
+        for bad in ["doing_stale_minutes = -5\n", "doing_stale_minutes = \"abc\"\n"] {
+            fs::write(tmp.path().join("config.toml"), bad).unwrap();
+            assert!(Home::open(tmp.path().to_path_buf()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn open_existing_creates_nothing_and_refuses_joined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        assert!(Home::open_existing(missing.clone()).is_err());
+        assert!(!missing.exists());
+
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let err = Home::open_existing(empty.clone()).unwrap_err().to_string();
+        assert!(err.contains("no Kanzo database"), "{err}");
+        assert!(fs::read_dir(&empty).unwrap().next().is_none(), "must create no files");
+
+        let joined = tmp.path().join("joined");
+        fs::create_dir(&joined).unwrap();
+        fs::write(joined.join("network"), "join 192.168.0.12:4242\n").unwrap();
+        let err = Home::open_existing(joined.clone()).unwrap_err().to_string();
+        assert!(err.contains("192.168.0.12:4242") && err.contains("kanzo leave"), "{err}");
+        assert!(!joined.join("kanzo.db").exists());
+        assert!(!joined.join("kanzo.lock").exists());
+        assert!(!joined.join("config.toml").exists());
     }
 }

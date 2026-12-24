@@ -350,7 +350,7 @@ pub async fn forward(host: &str, req: Request) -> Response {
 /// one: they name themselves in every request's `_meta` instead.
 pub fn handshake(initialized: Option<&ClientConfig>, meta: &RequestMetaObject) -> ClientConfig {
     initialized.cloned().unwrap_or_else(|| {
-        let info = meta.client_info().unwrap_or_else(|| Implementation::new("agent", ""));
+        let info = meta.client_info().unwrap_or_else(|| Implementation::new("", ""));
         ClientConfig::new(meta.client_capabilities().unwrap_or_default(), info)
             .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
     })
@@ -359,6 +359,7 @@ pub fn handshake(initialized: Option<&ClientConfig>, meta: &RequestMetaObject) -
 pub struct Upstream {
     host: String,
     session: Option<String>,
+    client: Option<ClientConfig>,
     folder: String,
     repos: String,
     images: PathBuf,
@@ -367,7 +368,7 @@ pub struct Upstream {
 impl Upstream {
     pub fn new(host: String, folder: &Path, repos: &[String], images: &Path) -> Self {
         let folder = folder.display().to_string();
-        Self { host, session: None, folder, repos: repos.join(","), images: images.to_path_buf() }
+        Self { host, session: None, client: None, folder, repos: repos.join(","), images: images.to_path_buf() }
     }
 
     pub fn host(&self) -> &str {
@@ -380,6 +381,10 @@ impl Upstream {
         name: &str,
         args: Option<Map<String, Value>>,
     ) -> Result<String, String> {
+        if self.client.as_ref() != Some(&client) {
+            self.session = None;
+            self.client = Some(client.clone());
+        }
         let init = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": client }).to_string();
         let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let call =
@@ -529,7 +534,9 @@ mod tests {
         let init = handshake(None, &meta);
         assert_eq!(init.protocol_version, ProtocolVersion::V_2025_11_25);
         assert_eq!(init.capabilities, roots);
-        assert_eq!(init.client_info.name, "agent");
+        // Unnamed clients stay "" so create_task/next_task on the host keep client_name == None
+        // while comments still fall back to "agent".
+        assert_eq!(init.client_info.name, "");
 
         meta.set_client_info(Implementation::new("claude-code", "2.1.309"));
         assert_eq!(handshake(None, &meta).client_info.name, "claude-code");
