@@ -1019,7 +1019,7 @@ async fn add_comment(State(home): Shared, Path(id): Path<i64>, Json(c): Json<New
         for file in &c.images {
             image_saved(h, file)?;
         }
-        s.add_comment(id, "me", &c.body, &c.images)
+        s.add_comment_by_human(id, &c.body, &c.images)
     })
     .await
 }
@@ -1795,7 +1795,7 @@ mod tests {
             assert_eq!(code, 200);
             for needle in [
                 r#"<select class="field" id="p-assigned">"#,
-                r#"Anyone (shared)"#,
+                r#"(not assigned)"#,
                 r#"id="p-from""#,
                 r#"data-prop="assigned""#,
                 r#"data-prop="from""#,
@@ -1811,7 +1811,13 @@ mod tests {
                 r#"#p-assigned"#,
                 r#"#p-from"#,
                 r#""Assigned""#,
-                r#"patchTask({ assigned_to: e.target.value })"#,
+                r#"patchTask({ assigned_to: val })"#,
+                r#"(not assigned)"#,
+                r#"Anyone (shared)"#,
+                r#"ASSIGN_UNASSIGNED"#,
+                r#"ASSIGN_SHARED"#,
+                r#"draftTask"#,
+                r#"finalizeDraft"#,
                 r#"state.board.agents"#,
                 r#"{0} (unknown)"#,
             ] {
@@ -2285,6 +2291,78 @@ mod tests {
             )
             .await;
             assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "done");
+        });
+    }
+
+    #[test]
+    fn web_comment_on_review_task_reopens_to_todo_and_keeps_assignee() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = test_home(&tmp);
+            let s = home.store().unwrap();
+            let p = s.create_project("race", "", None).unwrap();
+            let t = s
+                .create_task_in(
+                    p.id,
+                    "Race #36 sim",
+                    TaskPatch { status: Some("review".into()), assigned_to: Some("nexus".into()), ..Default::default() },
+                )
+                .unwrap();
+            s.update_task(t.id, TaskPatch { escalated: Some(true), ..Default::default() }).unwrap();
+
+            let req = format!("POST /api/tasks/{}/comments HTTP/1.0\r\nHost: 127.0.0.1:PORT", t.id);
+            assert_eq!(status(&home, Net::Private, &[], None, &req, r#"{"body":"Scope updated"}"#).await, "200");
+
+            let after = home.store().unwrap().get_task(t.id).unwrap();
+            assert_eq!(after.status, "todo");
+            assert!(!after.escalated);
+            assert_eq!(after.assigned_to.as_deref(), Some("nexus"));
+            let comments = home.store().unwrap().list_comments(t.id).unwrap();
+            assert_eq!(comments.len(), 2);
+            assert_eq!(comments[0].author, "me");
+            assert_eq!(comments[1].author, "kanzo");
+        });
+    }
+
+    #[test]
+    fn step10d_web_draft_backlog_to_todo_and_drag_review_stays_put() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = test_home(&tmp);
+            let s = home.store().unwrap();
+            s.set_column("backlog", true).unwrap();
+            let p = s.create_project("draft", "", None).unwrap();
+
+            // Create draft in backlog: no agent sees it.
+            let req = "POST /api/tasks HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
+                status(&home, Net::Private, &[], None, req, r#"{"project":"draft","title":"Draft item","status":"backlog"}"#).await,
+                "200"
+            );
+            let t = s.list_tasks(Some(p.id), None).unwrap().pop().unwrap();
+            assert_eq!((t.status.as_str(), t.step_seq, t.step_from.as_deref()), ("backlog", 1, Some("user")));
+            assert!(s.available_todo_for(Some(p.id), "ember").unwrap().is_empty());
+
+            // Finalize draft -> todo + ember: step_seq stays 1, step_from = "user".
+            let patch_req = format!("PATCH /api/tasks/{} HTTP/1.0\r\nHost: 127.0.0.1:PORT", t.id);
+            assert_eq!(
+                status(&home, Net::Private, &[], None, &patch_req, r#"{"status":"todo","assigned_to":"ember"}"#).await,
+                "200"
+            );
+            let finalized = s.get_task(t.id).unwrap();
+            assert_eq!(
+                (finalized.status.as_str(), finalized.assigned_to.as_deref(), finalized.step_seq, finalized.step_from.as_deref()),
+                ("todo", Some("ember"), 1, Some("user"))
+            );
+            assert!(s.available_todo_for(Some(p.id), "ember").unwrap().iter().any(|x| x.id == t.id));
+
+            // Web move into review stands still with no kanzo comment.
+            let move_req = format!("POST /api/tasks/{}/move HTTP/1.0\r\nHost: 127.0.0.1:PORT", t.id);
+            assert_eq!(status(&home, Net::Private, &[], None, &move_req, r#"{"status":"review"}"#).await, "200");
+            assert_eq!(s.get_task(t.id).unwrap().status, "review");
+            assert!(s.list_comments(t.id).unwrap().is_empty());
         });
     }
 }

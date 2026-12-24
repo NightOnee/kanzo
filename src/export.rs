@@ -63,6 +63,13 @@ struct TaskOut {
     children_done: i64,
     #[serde(skip_serializing_if = "is_zero")]
     missing_children: i64,
+    step_seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_actor: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    auto_hops: i64,
     waits_on: Vec<String>,
     images: Vec<String>,
     status: String,
@@ -93,6 +100,10 @@ impl TaskOut {
             children_total: task.children_total,
             children_done: task.children_done,
             missing_children: task.missing_children,
+            step_seq: task.step_seq,
+            step_from: task.step_from,
+            last_actor: task.last_actor,
+            auto_hops: task.auto_hops,
             waits_on,
             images,
             status: task.status,
@@ -194,6 +205,17 @@ fn markdown(board: &Board) -> String {
                 }
                 if let Some(to) = &t.assigned_to {
                     let _ = writeln!(md, "Assigned to: {to}.");
+                }
+                if t.step_seq > 1 {
+                    let from = t.step_from.as_deref().unwrap_or("user");
+                    let to = t.assigned_to.as_deref().unwrap_or("shared");
+                    let _ = writeln!(md, "Step {}: {from} -> {to}.", t.step_seq);
+                }
+                if let Some(last) = &t.last_actor {
+                    let _ = writeln!(md, "Last worked by: {last}.");
+                }
+                if t.auto_hops > 0 {
+                    let _ = writeln!(md, "Auto hops: {}.", t.auto_hops);
                 }
                 if let Some(pid) = t.parent_id {
                     let _ = writeln!(md, "Parent: #{pid}.");

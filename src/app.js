@@ -1090,6 +1090,14 @@ function parentChip(t) {
   return t.parent_id ? el("span", { class: "parent-chip" }, tr("Parent #{0}", t.parent_id)) : null;
 }
 
+function stepChip(t) {
+  if (!t.step_seq || t.step_seq <= 1) return null;
+  const from = t.step_from || "user";
+  const to = t.assigned_to || tr("shared");
+  return el("span", { class: "step-chip", title: tr("Step {0}: {1} -> {2}", t.step_seq, from, to) },
+    `Step ${t.step_seq} · ${from} → ${to}`);
+}
+
 // A board on an older version sends no hidden_properties.
 function isPropertyHidden(property) {
   return (state.board?.hidden_properties || []).includes(property);
@@ -1236,7 +1244,7 @@ function card(t, showProject, row) {
       el("span", { class: "num", title: tr("Copy {0}", key(t)), onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
         showProject ? el("span", { class: "dot", style: `background:${projectColor(t.project)}` }) : null, `#${t.id}`)),
     row ? null : escalated,
-    ...summary(t, takenChip(t), waitChip(t), urlChip(t), subtasksChip(t), parentChip(t)).slice(row ? 1 : 0));
+    ...summary(t, stepChip(t), takenChip(t), waitChip(t), urlChip(t), subtasksChip(t), parentChip(t)).slice(row ? 1 : 0));
   node.addEventListener("dragstart", (e) => {
     state.dragging = t.id;
     e.dataTransfer.effectAllowed = "move";
@@ -1318,16 +1326,32 @@ function wireDrop(col, list, status) {
 }
 
 const NEW_TITLE = "New task";
+const ASSIGN_UNASSIGNED = "__unassigned__";
+const ASSIGN_SHARED = "__shared__";
 let fresh = null;
+let draftTask = null;
 
 async function newTask(status) {
-  const { projects } = state.board;
+  const { projects, statuses = [] } = state.board;
   if (!projects.length) { toast(tr("Create a project first")); return; }
+  leavePanelField();
+  finalizeDraft();
+  dropFresh();
   const last = localStorageGet("kanzo.newTaskProject");
   const project = state.project !== "all" ? state.project
     : projects.some((p) => p.slug === last) ? last : projects[0].slug;
+  const hasBacklog = statuses.includes("backlog");
+  const wantsTodo = !status || status === "todo";
+  // Keep new web drafts out of todo until the user explicitly picks an agent or shared work.
+  const createStatus = wantsTodo && hasBacklog ? "backlog" : status;
   try {
-    const task = await api("POST", "/tasks", { project, title: NEW_TITLE, status });
+    const task = await api("POST", "/tasks", { project, title: NEW_TITLE, status: createStatus });
+    draftTask = {
+      id: task.id,
+      promoteToTodo: wantsTodo && hasBacklog,
+      assignedChoice: "unassigned",
+      statusTouched: false,
+    };
     await openTask(task.id);
     fresh = task.id;
     loadBoard();
@@ -1336,10 +1360,24 @@ async function newTask(status) {
   } catch (err) { toast(err.message); }
 }
 
+function finalizeDraft(exceptId = null) {
+  if (!draftTask || draftTask.id === exceptId) return;
+  const d = draftTask;
+  draftTask = null;
+  if (fresh === d.id) return;
+  if (!d.promoteToTodo || d.statusTouched || d.assignedChoice === "unassigned") return;
+  const fields = {
+    status: "todo",
+    assigned_to: d.assignedChoice === "shared" ? "" : d.assignedChoice,
+  };
+  api("PATCH", `/tasks/${d.id}`, fields).then(loadBoard, (err) => toast(err.message));
+}
+
 function dropFresh() {
   if (!fresh) return;
   const id = fresh;
   fresh = null;
+  if (draftTask && draftTask.id === id) draftTask = null;
   api("DELETE", `/tasks/${id}`).then(loadBoard, () => {});
 }
 
@@ -1352,8 +1390,19 @@ window.addEventListener("pagehide", () => {
     : null;
   if (fields) {
     fresh = null;
+  }
+  let patch = fields ? { ...fields } : null;
+  if (draftTask && panelTask && draftTask.id === panelTask.id && fresh !== draftTask.id
+      && draftTask.promoteToTodo && !draftTask.statusTouched && draftTask.assignedChoice !== "unassigned") {
+    patch = {
+      ...(patch || {}),
+      status: "todo",
+      assigned_to: draftTask.assignedChoice === "shared" ? "" : draftTask.assignedChoice,
+    };
+  }
+  if (patch && panelTask) {
     fetch(`${base()}/api/tasks/${panelTask.id}`, { method: "PATCH", keepalive: true,
-                                          headers: { "Content-Type": "application/json" }, body: JSON.stringify(fields) });
+                                          headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
   }
   if (fresh) fetch(`${base()}/api/tasks/${fresh}`, { method: "DELETE", keepalive: true });
 });
@@ -1430,6 +1479,7 @@ async function openTask(id) {
   if (state.menu === PROJECT_PICK_MENU) closeMenu();
   clearSelection();
   leavePanelField();
+  finalizeDraft(id);
   if (fresh !== id) dropFresh();
   state.task = id;
   document.querySelectorAll(".card.open").forEach((c) => c.classList.remove("open"));
@@ -1453,6 +1503,7 @@ function leavePanelField() {
 function closeTask() {
   if (state.menu === PROJECT_PICK_MENU) closeMenu();
   leavePanelField();
+  finalizeDraft();
   dropFresh();
   state.task = null;
   panelTask = null;
@@ -1496,17 +1547,27 @@ async function refreshTask() {
   const assigned = $("#p-assigned");
   const agents = (state.board && state.board.agents) || [];
   const current = task.assigned_to || "";
+  const isDraft = Boolean(draftTask && draftTask.id === task.id);
   const extra = current && !agents.some((a) => a.id === current) ? current : "";
-  const sig = JSON.stringify([agents, extra]);
+  const sig = JSON.stringify([isDraft, agents, extra]);
   if (assigned.dataset.sig !== sig) {
+    const emptyOptions = isDraft
+      ? [
+          el("option", { value: ASSIGN_UNASSIGNED }, tr("(not assigned)")),
+          el("option", { value: ASSIGN_SHARED }, tr("Anyone (shared)")),
+        ]
+      : [el("option", { value: "" }, tr("Anyone (shared)"))];
     assigned.replaceChildren(
-      el("option", { value: "" }, tr("Anyone (shared)")),
+      ...emptyOptions,
       ...agents.map((a) => el("option", { value: a.id }, a.label)),
     );
     if (extra) assigned.append(el("option", { value: extra }, tr("{0} (unknown)", extra)));
     assigned.dataset.sig = sig;
   }
-  assigned.value = current;
+  assigned.value = !isDraft ? current
+    : current ? current
+    : draftTask.assignedChoice === "shared" ? ASSIGN_SHARED
+    : ASSIGN_UNASSIGNED;
   const isParent = children.length > 0 || (task.missing_children || 0) > 0;
   assigned.hidden = isParent;
   const parentNote = $("#p-assigned-parent-note");
@@ -1534,6 +1595,22 @@ async function refreshTask() {
     updateAssignApplyLabel();
   }
   $("#p-from").textContent = task.created_by ? `${task.created_by}` : "—";
+  const stepRow = $("#p-step-row");
+  if (stepRow) {
+    stepRow.hidden = !(task.step_seq && task.step_seq > 1);
+    if (!stepRow.hidden) {
+      const from = task.step_from || "user";
+      const to = task.assigned_to || tr("shared");
+      $("#p-step").textContent = `Step ${task.step_seq} · ${from} → ${to}`;
+    }
+  }
+  const lastActorRow = $("#p-last-actor-row");
+  if (lastActorRow) {
+    lastActorRow.hidden = !task.last_actor;
+    if (!lastActorRow.hidden) {
+      $("#p-last-actor").textContent = task.last_actor;
+    }
+  }
   $("#p-parent-row").hidden = !parent;
   $("#p-parent").replaceChildren(...(parent ? [taskLink(parent)] : []));
   $("#p-children-row").hidden = !isParent;
@@ -1747,9 +1824,30 @@ function editDesc() {
 $("#p-desc-view").addEventListener("mousedown", (e) => { if (e.target.closest("a")) e.preventDefault(); });
 $("#p-desc-view").addEventListener("focus", editDesc);
 
-$("#p-status").addEventListener("change", (e) => patchTask({ status: e.target.value }));
+$("#p-status").addEventListener("change", (e) => {
+  if (panelTask && draftTask && draftTask.id === panelTask.id) draftTask.statusTouched = true;
+  patchTask({ status: e.target.value });
+});
 $("#p-priority").addEventListener("change", (e) => patchTask({ priority: e.target.value }));
-$("#p-assigned").addEventListener("change", (e) => patchTask({ assigned_to: e.target.value }));
+$("#p-assigned").addEventListener("change", (e) => {
+  const val = e.target.value;
+  if (panelTask && draftTask && draftTask.id === panelTask.id) {
+    if (val === ASSIGN_UNASSIGNED) {
+      draftTask.assignedChoice = "unassigned";
+      if (panelTask.assigned_to) patchTask({ assigned_to: "" });
+      return;
+    }
+    if (val === ASSIGN_SHARED) {
+      draftTask.assignedChoice = "shared";
+      if (panelTask.assigned_to) patchTask({ assigned_to: "" });
+      return;
+    }
+    draftTask.assignedChoice = val;
+    patchTask({ assigned_to: val });
+    return;
+  }
+  patchTask({ assigned_to: val });
+});
 function checkedAssignAgents() {
   return [...document.querySelectorAll("#p-assign-list input[type=checkbox]:checked")].map((i) => i.value);
 }
@@ -1972,6 +2070,7 @@ $("#p-delete").addEventListener("click", async () => {
   if (!(await ask(tr("Delete {0}{1}? This cannot be undone.", key(task), extra)))) return;
   try {
     if (fresh === task.id) fresh = null;
+    if (draftTask && draftTask.id === task.id) draftTask = null;
     await api("DELETE", `/tasks/${task.id}`);
     closeTask();
     loadBoard();

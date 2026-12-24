@@ -186,10 +186,41 @@ const MIGRATIONS: &[&str] = &[
          INSERT INTO events (kind, task_id, project_id, project, status_to)
          VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
      END;",
+    // Flat step tracking directly on tasks (no separate steps table, keeps 4 standard statuses and COMPATIBLE_FROM = 4).
+    // Eager backfill runs once in this migration transaction:
+    // - step_from = coalesce(NULLIF(trim(created_by),''), 'user')
+    // - last_actor = taken_by (when doing) -> latest comment author in the 6 AGENTS -> assigned_to
+    // events_task_updated also watches step_seq and step_from so /api/events reflects handoffs.
+    "ALTER TABLE tasks ADD COLUMN step_seq INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE tasks ADD COLUMN step_from TEXT;
+     ALTER TABLE tasks ADD COLUMN last_actor TEXT;
+     ALTER TABLE tasks ADD COLUMN auto_hops INTEGER NOT NULL DEFAULT 0;
+     UPDATE tasks SET
+         step_from = coalesce(NULLIF(trim(created_by), ''), 'user'),
+         last_actor = coalesce(
+             CASE WHEN status = 'doing' THEN NULLIF(trim(taken_by), '') END,
+             (SELECT lower(trim(c.author)) FROM comments c
+              WHERE c.task_id = tasks.id
+                AND lower(trim(c.author)) IN ('forge', 'khai', 'lens', 'kai', 'nexus', 'ember')
+              ORDER BY c.id DESC LIMIT 1),
+             NULLIF(trim(assigned_to), '')
+         );
+     DROP TRIGGER events_task_updated;
+     CREATE TRIGGER events_task_updated AFTER UPDATE ON tasks
+     WHEN old.status IS new.status AND (old.title IS NOT new.title OR old.description IS NOT new.description
+         OR old.tags IS NOT new.tags OR old.url IS NOT new.url OR old.human IS NOT new.human
+         OR old.project_id IS NOT new.project_id OR old.priority IS NOT new.priority
+         OR old.assigned_to IS NOT new.assigned_to OR old.parent_id IS NOT new.parent_id
+         OR old.step_seq IS NOT new.step_seq OR old.step_from IS NOT new.step_from) BEGIN
+         INSERT INTO events (kind, task_id, project_id, project, status_to)
+         VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
+     END;",
 ];
 
 /// Default age after which a task in `doing` is considered stale and returned to `todo`.
 pub const DEFAULT_DOING_STALE_MINUTES: i64 = 30;
+/// Maximum consecutive agent-to-agent handoffs without human intervention before auto-escalating.
+pub const MAX_AUTO_HANDOFFS: i64 = 6;
 /// Latest schema version defined by `MIGRATIONS`.
 pub const LATEST_SCHEMA_VERSION: usize = MIGRATIONS.len();
 
@@ -308,6 +339,17 @@ pub struct Task {
     /// Number of child tasks deleted/detached while this parent was open; blocks auto-`done`. Left out when zero.
     #[serde(skip_serializing_if = "is_zero")]
     pub missing_children: i64,
+    /// Current sequential step number on this task (starts at 1; increments on handoff/reopen).
+    pub step_seq: i64,
+    /// Who handed off or opened the current step (`"user"` for web actions, agent id otherwise). Left out when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_from: Option<String>,
+    /// Most recent actor who worked on this task; preserved when `taken_by` is cleared on leaving `doing`. Left out when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_actor: Option<String>,
+    /// Consecutive agent-to-agent handoffs without human intervention; reset on human action. Left out when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub auto_hops: i64,
     pub status: String,
     pub position: f64,
     pub created_at: String,
@@ -330,6 +372,15 @@ pub struct FanoutResult {
     pub children: Vec<Task>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<Task>,
+}
+
+/// Result of an atomic agent-to-agent handoff (`handoff_task` or auto-routed `update_task`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffResult {
+    pub task: Task,
+    /// True when reaching `MAX_AUTO_HANDOFFS` tripped the circuit breaker and escalated to `review`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub escalated_by_limit: bool,
 }
 
 impl Task {
@@ -1011,7 +1062,7 @@ impl Store {
     const TASK_SELECT: &str = "SELECT t.id, p.slug, t.title, t.description, t.status, t.position,
             t.created_at, t.updated_at, (SELECT count(*) FROM comments c WHERE c.task_id = t.id), t.tags, t.human,
             t.url, t.escalated, t.priority, t.taken_by, t.created_by, t.assigned_to, t.doing_since,
-            t.parent_id, t.missing_children
+            t.parent_id, t.missing_children, t.step_seq, t.step_from, t.last_actor, t.auto_hops
         FROM tasks t JOIN projects p ON p.id = t.project_id";
 
     fn task_row(r: &Row) -> rusqlite::Result<Task> {
@@ -1033,6 +1084,10 @@ impl Store {
             children_total: 0,
             children_done: 0,
             missing_children: r.get(19)?,
+            step_seq: r.get(20)?,
+            step_from: r.get(21)?,
+            last_actor: r.get(22)?,
+            auto_hops: r.get(23)?,
             status: r.get(4)?,
             position: r.get(5)?,
             created_at: r.get(6)?,
@@ -1274,18 +1329,24 @@ impl Store {
         let url = patch.url.as_deref().map(clean_url).transpose()?.unwrap_or_default();
         let priority = patch.priority.as_deref().map(clean_priority).transpose()?.flatten();
         let created_by = patch.created_by.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let step_from = created_by.map(normalize_actor).unwrap_or_else(|| "user".into());
         let assigned_to = patch.assigned_to.as_deref().map(clean_assigned_to).transpose()?.flatten();
         let parent_id = patch.parent_id.flatten();
         let id = self.write(|c| {
             if let Some(pid) = parent_id {
                 Self::check_parent(c, None, project_id, pid)?;
+                // Carbon F8: attaching a subtask to a single-assigned task clears the parent's assigned_to.
+                c.execute(
+                    &format!("UPDATE tasks SET assigned_to = NULL, updated_at = {NOW} WHERE id = ?1 AND assigned_to IS NOT NULL"),
+                    [pid],
+                )?;
             }
             let position = Self::end_of_column(c, status, 0)?;
             c.execute(
                 &format!(
                     "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                     created_by, assigned_to, parent_id, doing_since) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?4 = 'doing' THEN {NOW} ELSE NULL END)"
+                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?4 = 'doing' THEN {NOW} ELSE NULL END, 1, ?13, NULL, 0)"
                 ),
                 params![
                     project_id,
@@ -1299,7 +1360,8 @@ impl Store {
                     priority,
                     created_by,
                     assigned_to,
-                    parent_id
+                    parent_id,
+                    step_from
                 ],
             )?;
             let id = c.last_insert_rowid();
@@ -1347,14 +1409,15 @@ impl Store {
         let url = patch.url.as_deref().map(clean_url).transpose()?.unwrap_or_default();
         let priority = patch.priority.as_deref().map(clean_priority).transpose()?.flatten();
         let created_by = patch.created_by.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let step_from = created_by.map(normalize_actor).unwrap_or_else(|| "user".into());
         let human = patch.human.unwrap_or(false);
         let (parent_id, child_ids) = self.write(|c| {
             let parent_pos = Self::end_of_column(c, STATUSES[0], 0)?;
             c.execute(
                 "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                 created_by, assigned_to, parent_id, doing_since) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL)",
-                params![project_id, title, parent_desc, STATUSES[0], parent_pos, tags, url, human, priority, created_by],
+                 created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, 1, ?11, NULL, 0)",
+                params![project_id, title, parent_desc, STATUSES[0], parent_pos, tags, url, human, priority, created_by, step_from],
             )?;
             let parent_id = c.last_insert_rowid();
             let mut child_ids = Vec::with_capacity(cleaned.len());
@@ -1363,8 +1426,8 @@ impl Store {
                 let child_title = format!("{title} [{agent}]");
                 c.execute(
                     "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                     created_by, assigned_to, parent_id, doing_since) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 1, ?13, NULL, 0)",
                     params![
                         project_id,
                         child_title,
@@ -1377,7 +1440,8 @@ impl Store {
                         priority,
                         created_by,
                         *agent,
-                        parent_id
+                        parent_id,
+                        step_from
                     ],
                 )?;
                 let child_id = c.last_insert_rowid();
@@ -1575,11 +1639,11 @@ impl Store {
             && next != parent_status
         {
             let position = Self::end_of_column(c, next, parent_id)?;
-            let since = if next == STATUSES[1] { NOW } else { "NULL" };
             let clear_missing = if FINISHED.contains(&next) { ", missing_children = 0" } else { "" };
+            // A fan-out parent is never a leased agent claim, so its doing_since stays NULL.
             c.execute(
                 &format!(
-                    "UPDATE tasks SET status = ?1, position = ?2, doing_since = {since}, escalated = 0{clear_missing}, \
+                    "UPDATE tasks SET status = ?1, position = ?2, doing_since = NULL, escalated = 0{clear_missing}, \
                      updated_at = {NOW} WHERE id = ?3"
                 ),
                 params![next, position, parent_id],
@@ -1622,22 +1686,425 @@ impl Store {
         Ok(())
     }
 
+    fn has_children_in(c: &Connection, task_id: i64) -> Result<bool> {
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM tasks WHERE parent_id = ?1)", [task_id], |r| r.get(0))?)
+    }
+
+    /// Reject when a task in `doing` is currently held by a different agent.
+    fn check_doing_holder(current: &Task, caller: &str) -> Result<()> {
+        if current.status == "doing"
+            && let Some(owner) = current.taken_by.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !owner.eq_ignore_ascii_case(caller.trim())
+        {
+            return Err(Error::Invalid(format!(
+                "task {} is currently doing by {owner}; wait for it or ask the user to reassign",
+                current.key()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Execute an atomic agent-to-agent handoff inside the caller's write transaction.
+    /// Trips the ping-pong circuit breaker (`MAX_AUTO_HANDOFFS`) to `review + escalated=1` when exceeded.
+    fn perform_handoff_in(
+        c: &Connection,
+        current: &Task,
+        caller: &str,
+        next_to: &str,
+        comment_body: Option<&str>,
+        url: Option<&str>,
+        auto_routed: bool,
+    ) -> Result<bool> {
+        let new_seq = current.step_seq + 1;
+        let position_todo = Self::end_of_column(c, STATUSES[0], current.id)?;
+        let position_review = Self::end_of_column(c, STATUSES[2], current.id)?;
+        let tripped = current.auto_hops >= MAX_AUTO_HANDOFFS;
+        if tripped {
+            c.execute(
+                &format!(
+                    "UPDATE tasks SET status = ?1, position = ?2, escalated = 1, assigned_to = ?3, \
+                     step_from = ?4, last_actor = ?4, step_seq = ?5, doing_since = NULL, \
+                     url = coalesce(?6, url), updated_at = {NOW} WHERE id = ?7"
+                ),
+                params![STATUSES[2], position_review, next_to, caller, new_seq, url, current.id],
+            )?;
+            if let Some(body) = comment_body {
+                Self::insert_comment(c, current.id, caller, body)?;
+            }
+            let sys = format!(
+                "Step {new_seq}: auto-handoff limit ({MAX_AUTO_HANDOFFS}) reached ({caller} -> {next_to}); escalated to user for decision."
+            );
+            Self::insert_comment(c, current.id, "kanzo", &sys)?;
+        } else {
+            let new_hops = current.auto_hops + 1;
+            c.execute(
+                &format!(
+                    "UPDATE tasks SET status = ?1, position = ?2, escalated = 0, assigned_to = ?3, \
+                     step_from = ?4, last_actor = ?4, step_seq = ?5, auto_hops = ?6, doing_since = NULL, \
+                     url = coalesce(?7, url), updated_at = {NOW} WHERE id = ?8"
+                ),
+                params![STATUSES[0], position_todo, next_to, caller, new_seq, new_hops, url, current.id],
+            )?;
+            if let Some(body) = comment_body {
+                Self::insert_comment(c, current.id, caller, body)?;
+            }
+            let sys = if auto_routed {
+                format!("Step {new_seq}: auto-routed from review to todo ({caller} -> {next_to}).")
+            } else {
+                format!("Step {new_seq}: handed off from {caller} to {next_to}.")
+            };
+            Self::insert_comment(c, current.id, "kanzo", &sys)?;
+        }
+        if let Some(pid) = current.parent_id {
+            Self::sync_parent_status(c, pid)?;
+        }
+        Ok(tripped)
+    }
+
+    /// Execute an atomic escalation to Human Review inside the caller's write transaction.
+    /// Pins `assigned_to` and `last_actor` BEFORE `tasks_taken_by_ends` clears `taken_by`.
+    fn perform_escalate_in(
+        c: &Connection,
+        current: &Task,
+        caller: &str,
+        comment_body: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<()> {
+        let holder = valid_agent_id(Some(caller))
+            .or_else(|| valid_agent_id(current.taken_by.as_deref()))
+            .or_else(|| valid_agent_id(current.assigned_to.as_deref()))
+            .map(str::to_string)
+            .or_else(|| current.assigned_to.clone());
+        let position = if current.status != STATUSES[2] {
+            Some(Self::end_of_column(c, STATUSES[2], current.id)?)
+        } else {
+            None
+        };
+        let last_actor = normalize_actor(caller);
+        c.execute(
+            &format!(
+                "UPDATE tasks SET status = ?1, position = coalesce(?2, position), escalated = 1, \
+                 assigned_to = ?3, last_actor = ?4, doing_since = NULL, url = coalesce(?5, url), \
+                 updated_at = {NOW} WHERE id = ?6"
+            ),
+            params![STATUSES[2], position, holder, last_actor, url, current.id],
+        )?;
+        if let Some(body) = comment_body {
+            Self::insert_comment(c, current.id, caller, body)?;
+        }
+        if let Some(pid) = current.parent_id {
+            Self::sync_parent_status(c, pid)?;
+        }
+        Ok(())
+    }
+
+    /// Atomic MCP tool: hand a task off from `caller` to another canonical agent `next_to`.
+    pub fn handoff_task(
+        &self,
+        id: i64,
+        caller: &str,
+        next_to: &str,
+        comment_body: &str,
+        url: Option<&str>,
+    ) -> Result<HandoffResult> {
+        let caller = clean_required_agent(caller, "caller")?;
+        let next_to = clean_required_agent(next_to, "next_to")?;
+        if caller == next_to {
+            return Err(Error::Invalid(format!("cannot hand off a task to yourself ({caller})")));
+        }
+        let comment = check_handoff(&NewComment { author: caller, body: comment_body })?;
+        let clean_url = url.map(clean_url).transpose()?;
+        let escalated_by_limit = self.write(|c| {
+            let current = Self::get_task_in(c, id)?;
+            if current.human {
+                return Err(Error::Invalid("cannot hand off a human task".into()));
+            }
+            if Self::has_children_in(c, id)? || current.missing_children > 0 {
+                return Err(Error::Invalid("cannot hand off a parent task; hand off a subtask instead".into()));
+            }
+            Self::check_doing_holder(&current, caller)?;
+            Self::perform_handoff_in(c, &current, caller, next_to, Some(comment.body), clean_url.as_deref(), false)
+        })?;
+        Ok(HandoffResult { task: self.get_task(id)?, escalated_by_limit })
+    }
+
+    /// Atomic MCP tool: escalate a task to Human Review (`status=review, escalated=1`),
+    /// pinning the holder before the `tasks_taken_by_ends` trigger clears `taken_by`.
+    pub fn escalate_task(
+        &self,
+        id: i64,
+        caller: &str,
+        comment_body: &str,
+        url: Option<&str>,
+    ) -> Result<Task> {
+        let caller = clean_required_agent(caller, "caller")?;
+        let comment = check_handoff(&NewComment { author: caller, body: comment_body })?;
+        let clean_url = url.map(clean_url).transpose()?;
+        self.write(|c| {
+            let current = Self::get_task_in(c, id)?;
+            if current.human {
+                return Err(Error::Invalid("cannot escalate a human task".into()));
+            }
+            if Self::has_children_in(c, id)? || current.missing_children > 0 {
+                return Err(Error::Invalid("cannot escalate a parent task; escalate a subtask instead".into()));
+            }
+            Self::check_doing_holder(&current, caller)?;
+            Self::perform_escalate_in(c, &current, caller, Some(comment.body), clean_url.as_deref())
+        })?;
+        self.get_task(id)
+    }
+
+    /// Apply a task edit (and optional comment) for either Web (`actor = None`, Human) or MCP (`actor = Some(caller)`).
+    fn apply_update_with_actor_in(
+        &self,
+        c: &Connection,
+        id: i64,
+        edit: &Edit,
+        comment: Option<&NewComment<'_>>,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        let patch = edit.patch;
+        let current = Self::get_task_in(c, id)?;
+        let has_children = Self::has_children_in(c, id)?;
+        let is_parent = has_children || current.missing_children > 0;
+        let is_mcp_agent = actor.is_some();
+
+        // MCP guardrail: moving into `review` on a non-human, non-parent task.
+        if let Some(raw_caller) = actor
+            && patch.status.as_deref() == Some(STATUSES[2])
+            && !current.human
+            && !is_parent
+        {
+            Self::check_doing_holder(&current, raw_caller)?;
+            let caller_norm = normalize_actor(raw_caller);
+            let caller_agent = valid_agent_id(Some(raw_caller));
+            let effective_assigned = match edit.assigned_to {
+                Some(Some(a)) => Some(a),
+                Some(None) => None,
+                None => current.assigned_to.as_deref(),
+            };
+            let effective_agent = valid_agent_id(effective_assigned);
+
+            // Apply any non-status metadata fields first (title/desc/tags/url/priority/human/parent/waits).
+            let meta_patch = TaskPatch {
+                title: patch.title.clone(),
+                description: patch.description.clone(),
+                project_id: patch.project_id,
+                tags: patch.tags.clone(),
+                url: patch.url.clone(),
+                human: patch.human,
+                priority: patch.priority.clone(),
+                waits_on: patch.waits_on.clone(),
+                parent_id: patch.parent_id,
+                ..Default::default()
+            };
+            let meta_edit = self.check_edit(&meta_patch)?;
+            self.apply_edit_in(c, id, &meta_edit, actor)?;
+
+            let fresh = Self::get_task_in(c, id)?;
+            // Preserve pre-UPDATE taken_by in case apply_edit_in ran (status didn't change so taken_by is still intact).
+            let fresh_with_taken = Task { taken_by: current.taken_by.clone(), ..fresh };
+
+            if patch.escalated == Some(true) {
+                Self::perform_escalate_in(
+                    c,
+                    &fresh_with_taken,
+                    &caller_norm,
+                    comment.map(|cm| cm.body),
+                    None,
+                )?;
+                return Ok(());
+            }
+            if let Some(target) = effective_agent
+                && caller_agent != Some(target)
+                && !target.eq_ignore_ascii_case(raw_caller.trim())
+            {
+                // Auto-route as handoff A -> B (even without comment in the same call: catches 2-step dashboard#39).
+                Self::perform_handoff_in(
+                    c,
+                    &fresh_with_taken,
+                    &caller_norm,
+                    target,
+                    comment.map(|cm| cm.body),
+                    None,
+                    true,
+                )?;
+                return Ok(());
+            }
+            // Otherwise stay in `review` awaiting user acceptance; pin holder and last_actor.
+            let pinned = effective_assigned
+                .map(|s| valid_agent_id(Some(s)).unwrap_or(s))
+                .or(caller_agent)
+                .or_else(|| valid_agent_id(current.taken_by.as_deref()))
+                .map(str::to_string);
+            let pos = if fresh_with_taken.status != STATUSES[2] {
+                Some(Self::end_of_column(c, STATUSES[2], id)?)
+            } else {
+                None
+            };
+            c.execute(
+                &format!(
+                    "UPDATE tasks SET status = ?1, position = coalesce(?2, position), escalated = 0, \
+                     assigned_to = ?3, last_actor = ?4, doing_since = NULL, updated_at = {NOW} WHERE id = ?5"
+                ),
+                params![STATUSES[2], pos, pinned, caller_norm, id],
+            )?;
+            if let Some(cm) = comment {
+                Self::insert_comment(c, id, cm.author, cm.body)?;
+            }
+            if let Some(pid) = fresh_with_taken.parent_id {
+                Self::sync_parent_status(c, pid)?;
+            }
+            return Ok(());
+        }
+
+        // Standard MCP handoff via update_task(status="todo", assigned_to=B) where B != caller.
+        if let Some(raw_caller) = actor
+            && patch.status.as_deref() == Some(STATUSES[0])
+            && !current.human
+            && !is_parent
+        {
+            let caller_norm = normalize_actor(raw_caller);
+            let caller_agent = valid_agent_id(Some(raw_caller));
+            let effective_assigned = match edit.assigned_to {
+                Some(Some(a)) => Some(a),
+                Some(None) => None,
+                None => current.assigned_to.as_deref(),
+            };
+            if let Some(target) = valid_agent_id(effective_assigned)
+                && caller_agent != Some(target)
+                && !target.eq_ignore_ascii_case(raw_caller.trim())
+                && (current.status != STATUSES[0] || valid_agent_id(current.assigned_to.as_deref()) != Some(target))
+            {
+                Self::check_doing_holder(&current, raw_caller)?;
+                let meta_patch = TaskPatch {
+                    title: patch.title.clone(),
+                    description: patch.description.clone(),
+                    project_id: patch.project_id,
+                    tags: patch.tags.clone(),
+                    url: patch.url.clone(),
+                    human: patch.human,
+                    priority: patch.priority.clone(),
+                    waits_on: patch.waits_on.clone(),
+                    parent_id: patch.parent_id,
+                    ..Default::default()
+                };
+                let meta_edit = self.check_edit(&meta_patch)?;
+                self.apply_edit_in(c, id, &meta_edit, actor)?;
+                let fresh = Self::get_task_in(c, id)?;
+                let fresh_with_taken = Task { taken_by: current.taken_by.clone(), ..fresh };
+                Self::perform_handoff_in(
+                    c,
+                    &fresh_with_taken,
+                    &caller_norm,
+                    target,
+                    comment.map(|cm| cm.body),
+                    None,
+                    false,
+                )?;
+                return Ok(());
+            }
+        }
+
+        // Default path (Web edits or non-review/non-handoff MCP edits).
+        self.apply_edit_in(c, id, edit, actor)?;
+        if let Some(cm) = comment {
+            Self::insert_comment(c, id, cm.author, cm.body)?;
+            if patch.status.is_none() && patch.escalated != Some(true) {
+                let is_human_caller = !is_mcp_agent && is_human_author(cm.author);
+                Self::maybe_reopen_from_review_in(c, id, cm.author, is_human_caller)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reopen a `review` task to `todo` on a new comment according to BRIEF-10D §3e:
+    /// - Only when `status == 'review'`, `!human`, not a fan-out parent, `author != 'kanzo'`.
+    /// - `holder = assigned_to.or(valid_agent(last_actor)).or(taken_by)`.
+    /// - If `escalated == true`: ONLY a Human Web caller (`is_human_caller`) may reopen.
+    /// - If `escalated == false`: Human Web caller OR any author != holder may reopen; holder comment does not.
+    /// - If `holder` is empty: ONLY a Human Web caller may reopen.
+    fn maybe_reopen_from_review_in(
+        c: &Connection,
+        task_id: i64,
+        author: &str,
+        is_human_caller: bool,
+    ) -> Result<bool> {
+        let author_trim = author.trim();
+        if author_trim.eq_ignore_ascii_case("kanzo") {
+            return Ok(false);
+        }
+        let current = Self::get_task_in(c, task_id)?;
+        if current.status != STATUSES[2] || current.human {
+            return Ok(false);
+        }
+        if Self::has_children_in(c, task_id)? || current.missing_children > 0 {
+            return Ok(false);
+        }
+        let holder = current
+            .assigned_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| valid_agent_id(current.last_actor.as_deref()))
+            .or_else(|| valid_agent_id(current.taken_by.as_deref()))
+            .map(str::to_string);
+        let should_reopen = if current.escalated {
+            is_human_caller
+        } else {
+            match holder.as_deref() {
+                Some(h) => is_human_caller || !author_trim.eq_ignore_ascii_case(h),
+                None => is_human_caller,
+            }
+        };
+        if !should_reopen {
+            return Ok(false);
+        }
+        let step_from = if is_human_caller { "user".to_string() } else { normalize_actor(author_trim) };
+        let new_seq = current.step_seq + 1;
+        let new_hops = if is_human_caller { 0 } else { current.auto_hops };
+        let position = Self::end_of_column(c, STATUSES[0], task_id)?;
+        c.execute(
+            &format!(
+                "UPDATE tasks SET status = ?1, position = ?2, escalated = 0, assigned_to = ?3, \
+                 step_from = ?4, step_seq = ?5, auto_hops = ?6, doing_since = NULL, updated_at = {NOW} \
+                 WHERE id = ?7"
+            ),
+            params![STATUSES[0], position, holder, step_from, new_seq, new_hops, task_id],
+        )?;
+        let sys = match holder.as_deref() {
+            Some(h) => format!("Step {new_seq}: reopened from review to todo by {step_from} for {h}."),
+            None => format!("Step {new_seq}: reopened from review to todo by {step_from}."),
+        };
+        Self::insert_comment(c, task_id, "kanzo", &sys)?;
+        if let Some(pid) = current.parent_id {
+            Self::sync_parent_status(c, pid)?;
+        }
+        Ok(true)
+    }
+
     pub fn update_task(&self, id: i64, patch: TaskPatch) -> Result<Task> {
-        self.update_task_with_comment(id, patch, None)
+        self.update_task_with_comment_as(id, patch, None, None)
     }
 
     /// The edit and the comment, if any, are one write: both are saved or neither, and a refused
     /// comment or edit changes nothing, not even the change counter.
+    #[cfg(test)]
     pub fn update_task_with_comment(&self, id: i64, patch: TaskPatch, comment: Option<NewComment<'_>>) -> Result<Task> {
+        self.update_task_with_comment_as(id, patch, comment, None)
+    }
+
+    /// Same as `update_task_with_comment`, distinguishing Web (`actor = None`) from MCP (`actor = Some(caller)`).
+    pub fn update_task_with_comment_as(
+        &self,
+        id: i64,
+        patch: TaskPatch,
+        comment: Option<NewComment<'_>>,
+        actor: Option<&str>,
+    ) -> Result<Task> {
         let edit = self.check_edit(&patch)?;
         let comment = comment.as_ref().map(check_handoff).transpose()?;
-        self.write(|c| {
-            self.apply_edit(c, id, &edit)?;
-            if let Some(comment) = &comment {
-                Self::insert_comment(c, id, comment.author, comment.body)?;
-            }
-            Ok(())
-        })?;
+        self.write(|c| self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor))?;
         self.get_task(id)
     }
 
@@ -1650,9 +2117,21 @@ impl Store {
     pub fn update_task_fanout(
         &self,
         id: i64,
+        patch: TaskPatch,
+        agents: &[String],
+        comment: Option<NewComment<'_>>,
+    ) -> Result<FanoutResult> {
+        self.update_task_fanout_as(id, patch, agents, comment, None)
+    }
+
+    /// Same as `update_task_fanout`, distinguishing Web (`actor = None`) from MCP (`actor = Some(caller)`).
+    pub fn update_task_fanout_as(
+        &self,
+        id: i64,
         mut patch: TaskPatch,
         agents: &[String],
         comment: Option<NewComment<'_>>,
+        actor: Option<&str>,
     ) -> Result<FanoutResult> {
         let cleaned = clean_assigned_list(agents)?;
         let comment = comment.as_ref().map(check_handoff).transpose()?;
@@ -1668,19 +2147,13 @@ impl Store {
             if !is_parent && cleaned.is_empty() {
                 patch.assigned_to = Some(String::new());
                 let edit = self.check_edit(&patch)?;
-                self.apply_edit(c, id, &edit)?;
-                if let Some(comment) = &comment {
-                    Self::insert_comment(c, id, comment.author, comment.body)?;
-                }
+                self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor)?;
                 return Ok(Vec::new());
             }
             if !is_parent && cleaned.len() == 1 {
                 patch.assigned_to = Some(cleaned[0].to_string());
                 let edit = self.check_edit(&patch)?;
-                self.apply_edit(c, id, &edit)?;
-                if let Some(comment) = &comment {
-                    Self::insert_comment(c, id, comment.author, comment.body)?;
-                }
+                self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor)?;
                 return Ok(Vec::new());
             }
             if current.parent_id.is_some() {
@@ -1698,7 +2171,7 @@ impl Store {
             let child_waits = patch.waits_on.take();
             let edit = self.check_edit(&patch)?;
             // Bypass single-assignee parent check inside apply_edit by clearing assigned_to (always allowed).
-            self.apply_edit(c, id, &edit)?;
+            self.apply_edit_in(c, id, &edit, actor)?;
             if let Some(comment) = &comment {
                 Self::insert_comment(c, id, comment.author, comment.body)?;
             }
@@ -1707,6 +2180,11 @@ impl Store {
                 c.query_row("SELECT project_id FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
             let child_desc = strip_fanout_note(&updated_parent.description);
             let tags = updated_parent.tags.join(",");
+            let step_from = updated_parent
+                .created_by
+                .as_deref()
+                .map(normalize_actor)
+                .unwrap_or_else(|| "user".into());
             let mut existing_agents: HashSet<String> = existing_children
                 .into_iter()
                 .filter_map(|(_, a)| a.map(|s| s.trim().to_ascii_lowercase()))
@@ -1720,8 +2198,8 @@ impl Store {
                 let child_title = format!("{} [{agent}]", updated_parent.title);
                 c.execute(
                     "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                     created_by, assigned_to, parent_id, doing_since) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 1, ?13, NULL, 0)",
                     params![
                         parent_proj_id,
                         child_title,
@@ -1734,7 +2212,8 @@ impl Store {
                         updated_parent.priority,
                         updated_parent.created_by,
                         *agent,
-                        id
+                        id,
+                        step_from
                     ],
                 )?;
                 let cid = c.last_insert_rowid();
@@ -1788,14 +2267,15 @@ impl Store {
     }
 
     /// Runs in the caller's write, on its connection `c`: a later failure there undoes it.
-    fn apply_edit(&self, c: &Connection, id: i64, edit: &Edit) -> Result<()> {
+    /// `actor = None` means a Human Web action (resets `auto_hops = 0`, sets `step_from = 'user'`
+    /// if reassigning an open task, and leaves `last_actor` unchanged).
+    fn apply_edit_in(&self, c: &Connection, id: i64, edit: &Edit, actor: Option<&str>) -> Result<()> {
         let patch = edit.patch;
         let current = Self::get_task_in(c, id)?;
         let current_project_id: i64 =
             c.query_row("SELECT project_id FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let target_project_id = patch.project_id.unwrap_or(current_project_id);
-        let has_children: bool =
-            c.query_row("SELECT EXISTS (SELECT 1 FROM tasks WHERE parent_id = ?1)", [id], |r| r.get(0))?;
+        let has_children: bool = Self::has_children_in(c, id)?;
         // A parent task must never hold a single assigned_to (otherwise watchdogs would wake a single agent on it).
         if (has_children || current.missing_children > 0) && matches!(edit.assigned_to, Some(Some(_))) {
             return Err(Error::Invalid(
@@ -1810,10 +2290,18 @@ impl Store {
             if new_parent != current.parent_id || target_project_id != current_project_id {
                 Self::check_parent(c, Some(id), target_project_id, pid)?;
             }
+            if new_parent != current.parent_id {
+                // Carbon F8: attaching a subtask clears any single assigned_to on the parent task.
+                c.execute(
+                    &format!("UPDATE tasks SET assigned_to = NULL, updated_at = {NOW} WHERE id = ?1 AND assigned_to IS NOT NULL"),
+                    [pid],
+                )?;
+            }
         }
         let before: i64 = c.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
         // Only what the patch changes is written, and only then is the task newer.
         let status = patch.status.as_deref().filter(|s| *s != current.status);
+        let target_status = status.unwrap_or(&current.status);
         let heal_doing_since =
             patch.status.as_deref() == Some("doing") && current.status == "doing" && current.doing_since.is_none();
         let position = status.map(|s| Self::end_of_column(c, s, id)).transpose()?;
@@ -1821,6 +2309,12 @@ impl Store {
         let escalated = patch.escalated.or(status.map(|_| false));
         let taken_by = patch.taken_by.as_deref().map(str::trim).filter(|name| !name.is_empty());
         let clear_missing = status.is_some_and(|s| FINISHED.contains(&s));
+        let is_human = actor.is_none();
+        let set_user_step_from = is_human
+            && !FINISHED.contains(&target_status)
+            && matches!(edit.assigned_to, Some(Some(new_a)) if current.assigned_to.as_deref() != Some(new_a));
+        let new_step_from: Option<&str> = if set_user_step_from { Some("user") } else { None };
+        let reset_auto_hops = is_human;
         // One statement, so one edit is one event: task.moved when the status changes too.
         c.execute(
             &format!(
@@ -1832,6 +2326,8 @@ impl Store {
                    taken_by = coalesce(?13, taken_by), assigned_to = iif(?14, ?15, assigned_to),
                    parent_id = iif(?17, ?18, parent_id),
                    missing_children = CASE WHEN ?19 THEN 0 ELSE missing_children END,
+                   step_from = coalesce(?20, step_from),
+                   auto_hops = CASE WHEN ?21 THEN 0 ELSE auto_hops END,
                    doing_since = CASE
                        WHEN ?8 = 'doing' THEN {NOW}
                        WHEN ?8 IS NOT NULL THEN NULL
@@ -1846,7 +2342,9 @@ impl Store {
                    -- IS NOT, as a priority, taken_by, assigned_to or parent_id can be NULL, which <> can't tell apart.
                    IS NOT (title, project_id, human, tags, description, url, status, escalated, priority, taken_by, assigned_to, parent_id)
                    OR (?16 AND doing_since IS NULL)
-                   OR (?19 AND missing_children <> 0))"
+                   OR (?19 AND missing_children <> 0)
+                   OR (?20 IS NOT NULL AND step_from IS NOT ?20)
+                   OR (?21 AND auto_hops <> 0))"
             ),
             params![
                 edit.title,
@@ -1867,7 +2365,9 @@ impl Store {
                 heal_doing_since,
                 patch.parent_id.is_some(),
                 patch.parent_id.flatten(),
-                clear_missing
+                clear_missing,
+                new_step_from,
+                reset_auto_hops
             ],
         )?;
         // The events trigger doesn't watch escalated: one that changes in place is written here.
@@ -1926,16 +2426,17 @@ impl Store {
                 }
                 let moved = status.filter(|s| *s != task.status);
                 let heal_doing = status == Some("doing") && task.status == "doing" && task.doing_since.is_none();
-                if tags == task.tags && moved.is_none() && !heal_doing {
+                if tags == task.tags && moved.is_none() && !heal_doing && task.auto_hops == 0 {
                     continue;
                 }
                 let position = moved.map(|s| Self::end_of_column(c, s, id)).transpose()?;
                 let clear_missing = moved.is_some_and(|s| FINISHED.contains(&s));
-                // One statement per task, so one event per task.
+                // One statement per task, so one event per task. Human bulk action resets auto_hops = 0.
                 c.execute(
                     &format!(
                         "UPDATE tasks SET tags = ?1, status = coalesce(?2, status), position = coalesce(?3, position),
                            missing_children = CASE WHEN ?6 THEN 0 ELSE missing_children END,
+                           auto_hops = 0,
                            doing_since = CASE
                                WHEN ?2 = 'doing' THEN {NOW}
                                WHEN ?2 IS NOT NULL THEN NULL
@@ -2002,12 +2503,12 @@ impl Store {
                 }
             }
         };
-        // Another column makes the task newer and ends its escalation; a new place in the same one doesn't.
+        // Another column makes the task newer, ends its escalation, and resets auto_hops (Human drag).
         let status_changed = current.status != status;
         let touched = if status_changed {
             let since = if status == "doing" { NOW } else { "NULL" };
             let clear_missing = if FINISHED.contains(&status) { ", missing_children = 0" } else { "" };
-            format!(", doing_since = {since}, escalated = 0{clear_missing}, updated_at = {NOW}")
+            format!(", doing_since = {since}, escalated = 0, auto_hops = 0{clear_missing}, updated_at = {NOW}")
         } else if status == "doing" && current.doing_since.is_none() {
             format!(", doing_since = coalesce(doing_since, {NOW})")
         } else {
@@ -2095,15 +2596,16 @@ impl Store {
     }
 
     /// Return all stale `doing` tasks back to `todo` inside the caller's write transaction.
-    /// Keeps `assigned_to` and `created_by` intact, clears `doing_since` (with trigger safety net
-    /// for `taken_by` and `doing_since`), and adds a system comment authored by `"kanzo"` on each returned task.
+    /// Excludes fan-out parent tasks (`NOT HAS_CHILDREN`), keeps `assigned_to`, `created_by`,
+    /// `step_seq`, and `last_actor` intact (same step; previous actor history preserved), clears
+    /// `doing_since` (with trigger safety net for `taken_by`), and adds a `"kanzo"` system comment.
     fn release_stale_in(c: &Connection, stale_minutes: i64) -> Result<Vec<ReleasedTask>> {
         if stale_minutes <= 0 {
             return Ok(Vec::new());
         }
         let stale_secs = stale_minutes.saturating_mul(60);
         let stale: Vec<(ReleasedTask, Option<i64>)> = {
-            let mut stmt = c.prepare(
+            let sql = format!(
                 "SELECT t.id, p.slug, t.taken_by,
                         CAST((unixepoch('now') - unixepoch(t.doing_since)) / 60 AS INTEGER) AS age_min,
                         t.parent_id
@@ -2111,9 +2613,11 @@ impl Store {
                  JOIN projects p ON p.id = t.project_id
                  WHERE t.status = 'doing'
                    AND t.doing_since IS NOT NULL
+                   AND NOT {HAS_CHILDREN}
                    AND unixepoch('now') - unixepoch(t.doing_since) >= ?1
-                 ORDER BY t.id",
-            )?;
+                 ORDER BY t.id"
+            );
+            let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map([stale_secs], |r| {
                 Ok((
                     ReleasedTask { id: r.get(0)?, project: r.get(1)?, taken_by: r.get(2)?, minutes: r.get(3)? },
@@ -2222,13 +2726,18 @@ impl Store {
             let id: Option<i64> = c.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0)).optional()?;
             if let Some(id) = id {
                 let position = Self::end_of_column(c, to, id)?;
-                c.execute(
+                let last_actor = taken_by.map(normalize_actor);
+                let changed = c.execute(
                     &format!(
                         "UPDATE tasks SET status = ?1, position = ?2, escalated = 0, taken_by = ?4, \
-                         doing_since = {NOW}, updated_at = {NOW} WHERE id = ?3"
+                         last_actor = coalesce(?5, last_actor), doing_since = {NOW}, updated_at = {NOW} \
+                         WHERE id = ?3 AND status = 'todo' AND NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id = tasks.id) AND missing_children = 0"
                     ),
-                    params![to, position, id, taken_by],
+                    params![to, position, id, taken_by, last_actor],
                 )?;
+                if changed == 0 {
+                    return Ok((None, released));
+                }
                 let parent_id: Option<i64> =
                     c.query_row("SELECT parent_id FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
                 if let Some(pid) = parent_id {
@@ -2291,13 +2800,45 @@ impl Store {
         Ok(Comment { id: r.get(0)?, task_id: r.get(1)?, author: r.get(2)?, body: r.get(3)?, created_at: r.get(4)? })
     }
 
+    #[cfg(test)]
     pub fn add_comment(&self, task_id: i64, author: &str, body: &str, images: &[String]) -> Result<Comment> {
+        let author = clean_author(author);
+        self.add_comment_inner(task_id, author, body, images, is_human_author(author))
+    }
+
+    /// Add a comment authored by the human user through the Web UI (always `"me"`, may reopen `escalated=true`).
+    pub fn add_comment_by_human(&self, task_id: i64, body: &str, images: &[String]) -> Result<Comment> {
+        self.add_comment_inner(task_id, "me", body, images, true)
+    }
+
+    /// Add a comment authored by an authenticated MCP agent (never opens `escalated=true`, even if caller is named `"me"`/`"user"`).
+    pub fn add_comment_from_agent(
+        &self,
+        task_id: i64,
+        caller: &str,
+        body: &str,
+        images: &[String],
+    ) -> Result<Comment> {
+        let author = match caller.trim() {
+            "" => "agent",
+            a => a,
+        };
+        self.add_comment_inner(task_id, author, body, images, false)
+    }
+
+    fn add_comment_inner(
+        &self,
+        task_id: i64,
+        author: &str,
+        body: &str,
+        images: &[String],
+        is_human_caller: bool,
+    ) -> Result<Comment> {
         let body = body.trim();
         if body.is_empty() && images.is_empty() {
             return Err(Error::Invalid("comment body is empty".into()));
         }
         images.iter().try_for_each(|f| check_image(f))?;
-        let author = clean_author(author);
         self.get_task(task_id)?;
         let id = self.write(|c| {
             let id = Self::insert_comment(c, task_id, author, body)?;
@@ -2305,6 +2846,7 @@ impl Store {
             for file in images {
                 insert.execute(params![task_id, id, file])?;
             }
+            Self::maybe_reopen_from_review_in(c, task_id, author, is_human_caller)?;
             Ok(id)
         })?;
         self.get_comment(id)
@@ -2445,7 +2987,7 @@ const WAITING: &str = "EXISTS (SELECT 1 FROM task_waits w JOIN tasks b ON b.id =
 /// Fan-out parent tasks (or parents awaiting replacement of deleted children) must never wake
 /// agents or be claimed via `next_task`, even though their `assigned_to` is NULL.
 const HAS_CHILDREN: &str = "(EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id = t.id) OR t.missing_children > 0)";
-const QUALIFIERS: [&str; 18] = [
+const QUALIFIERS: [&str; 19] = [
     "tag",
     "status",
     "project",
@@ -2461,6 +3003,7 @@ const QUALIFIERS: [&str; 18] = [
     "priority",
     "assigned",
     "from",
+    "step",
     "is",
     "has",
     "no",
@@ -2539,6 +3082,7 @@ impl Filter {
                 format!("t.id IN (SELECT task_id FROM comments WHERE has_word(body, {}))", self.bind(word))
             }
             ("id", range) => range_sql("t.id", range, number)?,
+            ("step", range) => range_sql("t.step_seq", range, number)?,
             ("comments", range) => range_sql(COMMENT_COUNT, range, number)?,
             ("images", range) => range_sql(IMAGE_COUNT, range, number)?,
             ("created", range) => range_sql("substr(t.created_at, 1, 10)", range, date)?,
@@ -2553,7 +3097,10 @@ impl Filter {
                 format!("coalesce(t.assigned_to IS NOT NULL AND same_name(t.assigned_to, {}), 0)", self.bind(name))
             }
             ("from", name) => {
-                format!("coalesce(t.created_by IS NOT NULL AND same_name(t.created_by, {}), 0)", self.bind(name))
+                let b = self.bind(name);
+                format!(
+                    "coalesce((t.created_by IS NOT NULL AND same_name(t.created_by, {b})) OR (t.step_from IS NOT NULL AND same_name(t.step_from, {b})), 0)"
+                )
             }
             ("is", "human") => "t.human".to_string(),
             ("is", "waiting") => WAITING.to_string(),
@@ -2723,6 +3270,42 @@ fn clean_priority(input: &str) -> Result<Option<i64>> {
         Some(n) => Ok(Some(n)),
         None => Err(Error::Invalid(format!("unknown priority {text:?}; use one of: P0 (highest), P1, P2, P3"))),
     }
+}
+
+/// True when `s` identifies the human user (`"me"` in comments or `"user"` in `created_by`/`step_from`).
+pub fn is_human_author(s: &str) -> bool {
+    let t = s.trim();
+    t.eq_ignore_ascii_case("me") || t.eq_ignore_ascii_case("user")
+}
+
+/// Returns the canonical lowercase agent id if `raw` matches one of the 6 `AGENTS`.
+fn valid_agent_id(raw: Option<&str>) -> Option<&'static str> {
+    let s = raw?.trim();
+    AGENTS.iter().find(|a| a.id.eq_ignore_ascii_case(s)).map(|a| a.id)
+}
+
+/// Normalizes an actor identifier for `step_from` / `last_actor` (`"me"`/`"user"` -> `"user"`, known agent -> lowercase id).
+fn normalize_actor(raw: &str) -> String {
+    let t = raw.trim();
+    if is_human_author(t) {
+        "user".to_string()
+    } else if let Some(id) = valid_agent_id(Some(t)) {
+        id.to_string()
+    } else if t.is_empty() {
+        "agent".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Validates and normalizes a required canonical agent id (used by `handoff_task` / `escalate_task`).
+fn clean_required_agent(input: &str, field: &str) -> Result<&'static str> {
+    let text = input.trim();
+    if let Some(id) = valid_agent_id(Some(text)) {
+        return Ok(id);
+    }
+    let valid = AGENTS.iter().map(|a| a.id).collect::<Vec<_>>().join(", ");
+    Err(Error::Invalid(format!("invalid {field} {text:?}; use one of: {valid}")))
 }
 
 /// Validates and normalizes `assigned_to` against `AGENTS` (case-insensitive, stored lowercase).
@@ -4221,9 +4804,11 @@ mod tests {
         s.add_comment(t.id, "claude-code", "Done, see PR", &[]).unwrap();
         s.add_comment(t.id, "", "thanks", &[]).unwrap();
         let comments = s.list_comments(t.id).unwrap();
-        assert_eq!(comments.iter().map(|c| c.author.as_str()).collect::<Vec<_>>(), ["claude-code", "me"]);
+        // Human comment on a review task reopens it to todo and appends a "kanzo" system comment.
+        assert_eq!(comments.iter().map(|c| c.author.as_str()).collect::<Vec<_>>(), ["claude-code", "me", "kanzo"]);
+        assert_eq!(s.get_task(t.id).unwrap().status, "todo");
         assert!(s.add_comment(t.id, "me", " ", &[]).is_err());
-        assert_eq!(s.get_task(t.id).unwrap().comments, 2);
+        assert_eq!(s.get_task(t.id).unwrap().comments, 3);
         let tagged =
             s.update_task(t.id, TaskPatch { tags: Some(" Bug, UI,bug ,, needs  review".into()), ..Default::default() });
         assert_eq!(tagged.unwrap().tags, ["bug", "ui", "needs review"]);
@@ -4233,7 +4818,7 @@ mod tests {
         let gone = s.add_comment(t.id, "me", "typo", &[]).unwrap();
         assert_eq!(s.delete_comment(gone.id).unwrap().body, "typo");
         assert!(s.delete_comment(gone.id).is_err());
-        assert_eq!(s.get_task(t.id).unwrap().comments, 2);
+        assert_eq!(s.get_task(t.id).unwrap().comments, 3);
         assert_eq!(s.find_project("api").unwrap().open, 1);
 
         s.delete_task(t.id).unwrap();
@@ -5210,5 +5795,383 @@ mod tests {
         s.delete_task(p3.parent.id).unwrap();
         assert_eq!(s.get_task(p3.children[0].id).unwrap().parent_id, None);
         assert_eq!(s.get_task(p3.children[1].id).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn step10d_dashboard39_handoff_and_two_step_autoroute() {
+        let (_dir, s) = store();
+        let p = s.create_project("dashboard", "", None).unwrap();
+
+        // Scenario 1: standard handoff_task (ember -> lens step 1, lens claim, handoff -> ember).
+        let t = s
+            .create_task_in(
+                p.id,
+                "Export/import #39",
+                TaskPatch {
+                    created_by: Some("ember".into()),
+                    assigned_to: Some("lens".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((t.step_seq, t.step_from.as_deref(), t.assigned_to.as_deref(), t.auto_hops), (1, Some("ember"), Some("lens"), 0));
+        let claimed = s.next_task_matching(Some(p.id), "", Some("lens")).unwrap().unwrap();
+        assert_eq!((claimed.id, claimed.last_actor.as_deref()), (t.id, Some("lens")));
+        let res = s.handoff_task(t.id, "lens", "ember", "Export ready for import check", Some("https://example.com/pr/39")).unwrap();
+        assert!(!res.escalated_by_limit);
+        let a = res.task;
+        assert_eq!(a.status, "todo");
+        assert!(!a.escalated);
+        assert_eq!(a.step_seq, 2);
+        assert_eq!(a.step_from.as_deref(), Some("lens"));
+        assert_eq!(a.assigned_to.as_deref(), Some("ember"));
+        assert_eq!(a.last_actor.as_deref(), Some("lens"));
+        assert_eq!(a.auto_hops, 1);
+        assert_eq!(a.url, "https://example.com/pr/39");
+        assert!(s.available_todo_for(Some(p.id), "ember").unwrap().iter().any(|x| x.id == t.id));
+        assert!(!s.available_todo_for(Some(p.id), "lens").unwrap().iter().any(|x| x.id == t.id));
+        let cs = s.list_comments(t.id).unwrap();
+        assert!(cs.iter().any(|c| c.author == "kanzo" && c.body.contains("Step 2: handed off from lens to ember.")));
+
+        // Scenario 2: legacy 2-step handoff (add_comment while doing, then update review without comment; assigned_to is ember).
+        let t2 = s
+            .create_task_in(
+                p.id,
+                "Two-step #39",
+                TaskPatch {
+                    created_by: Some("ember".into()),
+                    assigned_to: Some("ember".into()),
+                    status: Some("doing".into()),
+                    taken_by: Some("lens".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.add_comment_from_agent(t2.id, "lens", "Export xong, nho ember check", &[]).unwrap();
+        let after2 = s
+            .update_task_with_comment_as(
+                t2.id,
+                TaskPatch { status: Some("review".into()), ..Default::default() },
+                None,
+                Some("lens"),
+            )
+            .unwrap();
+        assert_eq!(after2.status, "todo");
+        assert!(!after2.escalated);
+        assert_eq!(after2.step_seq, 2);
+        assert_eq!(after2.step_from.as_deref(), Some("lens"));
+        assert_eq!(after2.assigned_to.as_deref(), Some("ember"));
+        assert_eq!(after2.auto_hops, 1);
+        assert!(s.list_comments(t2.id).unwrap().iter().any(|c| c.author == "kanzo" && c.body.contains("auto-routed")));
+
+        // Scenario 3: Web drag/PATCH into review stays in review with no kanzo comment.
+        let t3 = s
+            .create_task_in(
+                p.id,
+                "Web drag review",
+                TaskPatch { assigned_to: Some("ember".into()), status: Some("doing".into()), ..Default::default() },
+            )
+            .unwrap();
+        let after3 = s.update_task(t3.id, TaskPatch { status: Some("review".into()), ..Default::default() }).unwrap();
+        assert_eq!(after3.status, "review");
+        assert!(s.list_comments(t3.id).unwrap().is_empty());
+
+        // Scenario 4: normal submit to review when assigned_to == caller stays in review; holder comment does not reopen.
+        let t4 = s
+            .create_task_in(
+                p.id,
+                "Normal submit",
+                TaskPatch { assigned_to: Some("lens".into()), status: Some("doing".into()), ..Default::default() },
+            )
+            .unwrap();
+        let after4 = s
+            .update_task_with_comment_as(
+                t4.id,
+                TaskPatch { status: Some("review".into()), ..Default::default() },
+                Some(NewComment { author: "lens", body: "Done, waiting accept" }),
+                Some("lens"),
+            )
+            .unwrap();
+        assert_eq!(after4.status, "review");
+        assert!(!after4.escalated);
+        assert_eq!(after4.assigned_to.as_deref(), Some("lens"));
+        assert_eq!(after4.last_actor.as_deref(), Some("lens"));
+        s.add_comment_from_agent(t4.id, "lens", "Extra note", &[]).unwrap();
+        assert_eq!(s.get_task(t4.id).unwrap().status, "review");
+
+        // Scenario 5: standard handoff via update_task(status=todo, assigned_to=ember) with comment.
+        let t5 = s
+            .create_task_in(
+                p.id,
+                "Update todo handoff",
+                TaskPatch { assigned_to: Some("lens".into()), status: Some("doing".into()), ..Default::default() },
+            )
+            .unwrap();
+        let after5 = s
+            .update_task_with_comment_as(
+                t5.id,
+                TaskPatch { status: Some("todo".into()), assigned_to: Some("ember".into()), ..Default::default() },
+                Some(NewComment { author: "lens", body: "Passing to ember" }),
+                Some("lens"),
+            )
+            .unwrap();
+        assert_eq!(after5.status, "todo");
+        assert_eq!(after5.assigned_to.as_deref(), Some("ember"));
+        assert_eq!(after5.step_from.as_deref(), Some("lens"));
+        assert_eq!(after5.step_seq, 2);
+        assert_eq!(after5.auto_hops, 1);
+    }
+
+    #[test]
+    fn step10d_shared_escalate_pins_holder_and_escalated_lock() {
+        let (_dir, s) = store();
+        let p = s.create_project("race", "", None).unwrap();
+
+        // Scenario 6: shared task claimed by nexus -> escalate pins assigned_to=nexus, last_actor=nexus.
+        let t = s.create_task(p.id, "Shared #36", "").unwrap();
+        assert_eq!(t.assigned_to, None);
+        s.next_task_matching(Some(p.id), "", Some("nexus")).unwrap().unwrap();
+        let esc = s.escalate_task(t.id, "nexus", "Need decision on schema", None).unwrap();
+        assert_eq!((esc.status.as_str(), esc.escalated), ("review", true));
+        assert_eq!(esc.taken_by, None);
+        assert_eq!(esc.assigned_to.as_deref(), Some("nexus"));
+        assert_eq!(esc.last_actor.as_deref(), Some("nexus"));
+
+        // Self-comment does NOT reopen.
+        s.add_comment_from_agent(t.id, "nexus", "Adding context", &[]).unwrap();
+        assert_eq!(s.get_task(t.id).unwrap().status, "review");
+
+        // Scenario 7: third-party agent (khai) comment does NOT reopen escalated=true or clear escalated.
+        s.add_comment_from_agent(t.id, "khai", "FYI 2M rows", &[]).unwrap();
+        let still = s.get_task(t.id).unwrap();
+        assert_eq!((still.status.as_str(), still.escalated), ("review", true));
+
+        // Spoofed MCP author="me" does NOT reopen escalated=true either.
+        s.add_comment_from_agent(t.id, "me", "Spoof", &[]).unwrap();
+        let still2 = s.get_task(t.id).unwrap();
+        assert_eq!((still2.status.as_str(), still2.escalated), ("review", true));
+
+        // Human Web comment ("me") DOES reopen, waking only nexus (not forge).
+        s.add_comment_by_human(t.id, "Approved, go ahead", &[]).unwrap();
+        let reopened = s.get_task(t.id).unwrap();
+        assert_eq!((reopened.status.as_str(), reopened.escalated), ("todo", false));
+        assert_eq!(reopened.assigned_to.as_deref(), Some("nexus"));
+        assert_eq!(reopened.step_from.as_deref(), Some("user"));
+        assert_eq!(reopened.step_seq, 2);
+        assert_eq!(reopened.auto_hops, 0);
+        assert!(s.available_todo_for(Some(p.id), "nexus").unwrap().iter().any(|x| x.id == t.id));
+        assert!(!s.available_todo_for(Some(p.id), "forge").unwrap().iter().any(|x| x.id == t.id));
+
+        // Scenario 8: peer comment on non-escalated review reopens to todo for holder.
+        let t2 = s
+            .create_task_in(
+                p.id,
+                "Peer review",
+                TaskPatch { status: Some("review".into()), assigned_to: Some("lens".into()), ..Default::default() },
+            )
+            .unwrap();
+        s.add_comment_from_agent(t2.id, "ember", "Please fix typo", &[]).unwrap();
+        let r2 = s.get_task(t2.id).unwrap();
+        assert_eq!((r2.status.as_str(), r2.assigned_to.as_deref(), r2.step_from.as_deref(), r2.step_seq), ("todo", Some("lens"), Some("ember"), 2));
+
+        // Scenario 9: review with no holder -> agent comment does not reopen; human comment reopens (still shared).
+        let t3 = s
+            .create_task_in(p.id, "Ownerless review", TaskPatch { status: Some("review".into()), ..Default::default() })
+            .unwrap();
+        s.add_comment_from_agent(t3.id, "ember", "Agent note", &[]).unwrap();
+        assert_eq!(s.get_task(t3.id).unwrap().status, "review");
+        s.add_comment_by_human(t3.id, "Please resume", &[]).unwrap();
+        let r3 = s.get_task(t3.id).unwrap();
+        assert_eq!((r3.status.as_str(), r3.assigned_to.as_deref(), r3.step_seq), ("todo", None, 2));
+    }
+
+    #[test]
+    fn step10d_pingpong_circuit_breaker_and_human_reset() {
+        let (_dir, s) = store();
+        let p = s.create_project("loop", "", None).unwrap();
+        let t = s
+            .create_task_in(p.id, "Ping pong", TaskPatch { assigned_to: Some("lens".into()), ..Default::default() })
+            .unwrap();
+        let mut from = "lens";
+        let mut to = "ember";
+        for hop in 1..=MAX_AUTO_HANDOFFS {
+            let res = s.handoff_task(t.id, from, to, &format!("hop {hop}"), None).unwrap();
+            assert!(!res.escalated_by_limit, "hop {hop} should stay todo");
+            assert_eq!(res.task.status, "todo");
+            assert_eq!(res.task.auto_hops, hop);
+            assert_eq!(res.task.step_seq, hop + 1);
+            std::mem::swap(&mut from, &mut to);
+        }
+        // 7th handoff trips the circuit breaker to review + escalated=1.
+        let tripped = s.handoff_task(t.id, from, to, "hop 7", None).unwrap();
+        assert!(tripped.escalated_by_limit);
+        assert_eq!((tripped.task.status.as_str(), tripped.task.escalated), ("review", true));
+        assert!(s.list_comments(t.id).unwrap().iter().any(|c| c.author == "kanzo" && c.body.contains("limit")));
+        // Human web comment reopens and resets auto_hops = 0.
+        s.add_comment_by_human(t.id, "Decision made, continue", &[]).unwrap();
+        let after = s.get_task(t.id).unwrap();
+        assert_eq!((after.status.as_str(), after.escalated, after.auto_hops), ("todo", false, 0));
+    }
+
+    #[test]
+    fn step10d_fanout_escalate_stale_and_attach_clears_parent_assigned() {
+        let (_dir, mut s) = store();
+        let p = s.create_project("fan", "", None).unwrap();
+        let f = s
+            .create_task_fanout(p.id, "Parallel job", TaskPatch::default(), &["lens".into(), "ember".into()])
+            .unwrap();
+        let pid = f.parent.id;
+        let lens_child = f.children[0].id;
+        // Handoff/escalate directly on parent is rejected.
+        assert!(s.handoff_task(pid, "lens", "ember", "nope", None).is_err());
+        assert!(s.escalate_task(pid, "lens", "nope", None).is_err());
+
+        // Child claims & escalates -> parent stays doing with doing_since = NULL; stale release skips parent.
+        s.next_task_matching(Some(p.id), "", Some("lens")).unwrap().unwrap();
+        s.escalate_task(lens_child, "lens", "Need user", None).unwrap();
+        let parent = s.get_task(pid).unwrap();
+        assert_eq!(parent.status, "doing");
+        assert_eq!(parent.doing_since, None);
+        // Simulate stale check even if doing_since were manually backdated on parent.
+        s.conn.execute("UPDATE tasks SET doing_since = datetime('now', '-60 minutes') WHERE id = ?1", [pid]).unwrap();
+        s.set_doing_stale_minutes(1);
+        let released = s.release_stale().unwrap();
+        assert!(!released.iter().any(|r| r.id == pid));
+        assert_eq!(s.get_task(pid).unwrap().status, "doing");
+
+        // Child can handoff independently on its own card.
+        let ch = s.handoff_task(lens_child, "lens", "kai", "Help on child", None).unwrap();
+        assert_eq!((ch.task.status.as_str(), ch.task.assigned_to.as_deref(), ch.task.step_seq), ("todo", Some("kai"), 2));
+
+        // Carbon F8: attaching a subtask via parent_id clears single assigned_to on parent.
+        let single = s
+            .create_task_in(p.id, "Single task", TaskPatch { assigned_to: Some("lens".into()), ..Default::default() })
+            .unwrap();
+        s.create_task_in(
+            p.id,
+            "Subtask attached",
+            TaskPatch { assigned_to: Some("ember".into()), parent_id: Some(Some(single.id)), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(s.get_task(single.id).unwrap().assigned_to, None);
+    }
+
+    #[test]
+    fn step10d_holder_permission_and_atomic_rollback() {
+        let (_dir, s) = store();
+        let p = s.create_project("perm", "", None).unwrap();
+        let t = s
+            .create_task_in(
+                p.id,
+                "Held by lens",
+                TaskPatch { status: Some("todo".into()), assigned_to: Some("lens".into()), ..Default::default() },
+            )
+            .unwrap();
+        s.next_task_matching(Some(p.id), "", Some("lens")).unwrap().unwrap();
+        let before = s.get_task(t.id).unwrap();
+        let changes_before: String =
+            s.conn.query_row("SELECT value FROM meta WHERE key = 'changes'", [], |r| r.get(0)).unwrap();
+
+        // Scenario 12: forge cannot handoff or escalate a task lens is currently doing.
+        assert!(s.handoff_task(t.id, "forge", "ember", "steal", None).is_err());
+        assert!(s.escalate_task(t.id, "forge", "steal", None).is_err());
+        // Cannot handoff to self.
+        assert!(s.handoff_task(t.id, "lens", "lens", "self", None).is_err());
+
+        // Scenario 15: atomic rollback on empty comment, >16KiB comment, unknown agent, bad image.
+        assert!(s.handoff_task(t.id, "lens", "ember", "   ", None).is_err());
+        let too_big = "x".repeat(HANDOFF_MAX + 1);
+        assert!(s.handoff_task(t.id, "lens", "ember", &too_big, None).is_err());
+        assert!(s.handoff_task(t.id, "lens", "khaii", "typo agent", None).is_err());
+        assert!(s.add_comment_by_human(t.id, "bad img", &["../evil.png".into()]).is_err());
+
+        let after = s.get_task(t.id).unwrap();
+        let changes_after: String =
+            s.conn.query_row("SELECT value FROM meta WHERE key = 'changes'", [], |r| r.get(0)).unwrap();
+        assert_eq!((after.status, after.step_seq, after.auto_hops, after.assigned_to), (before.status, before.step_seq, before.auto_hops, before.assigned_to));
+        assert_eq!(changes_after, changes_before);
+    }
+
+    #[test]
+    fn step10d_migration_backfill_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        // Run migrations 0..LATEST-1 (schema v20, before flat step columns).
+        for (i, sql) in MIGRATIONS[..LATEST_SCHEMA_VERSION - 1].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [(i + 1).to_string()],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO projects (slug, name) VALUES ('mig', 'Mig')", []).unwrap();
+        let pid: i64 = conn.last_insert_rowid();
+        // Seed representative rows.
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to) VALUES (?1, 'todo assigned', 'todo', 1, 'ember', 'lens')", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to) VALUES (?1, 'todo shared', 'todo', 2, NULL, NULL)", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to, taken_by, doing_since) VALUES (?1, 'doing taken', 'doing', 1, 'khai', 'nexus', 'nexus', strftime('%Y-%m-%dT%H:%M:%SZ','now'))", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to, taken_by, doing_since) VALUES (?1, 'doing untaken', 'doing', 2, 'khai', 'forge', NULL, strftime('%Y-%m-%dT%H:%M:%SZ','now'))", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to, escalated) VALUES (?1, 'review esc', 'review', 1, 'user', NULL, 1)", [pid]).unwrap();
+        let rev_esc_id: i64 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO comments (task_id, author, body) VALUES (?1, 'LENS', 'asked user')", [rev_esc_id]).unwrap();
+        conn.execute("INSERT INTO comments (task_id, author, body) VALUES (?1, 'me', 'note')", [rev_esc_id]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to, escalated) VALUES (?1, 'review plain', 'review', 2, 'user', 'kai', 0)", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by) VALUES (?1, 'done task', 'done', 1, 'user')", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, human) VALUES (?1, 'human task', 'todo', 3, 'user', 1)", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by) VALUES (?1, 'parent task', 'doing', 3, 'khai')", [pid]).unwrap();
+        let parent_id: i64 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to, parent_id) VALUES (?1, 'child task', 'todo', 4, 'khai', 'ember', ?2)", params![pid, parent_id]).unwrap();
+        drop(conn);
+
+        // Migrate once.
+        let s = Store::open(&db_path, None).unwrap();
+        s.migrate().unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        // Migrate twice (idempotent).
+        s.migrate().unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+
+        let all = s.list_tasks(Some(pid), None).unwrap();
+        let by_title = |name: &str| all.iter().find(|t| t.title == name).unwrap();
+        assert_eq!((by_title("todo assigned").step_seq, by_title("todo assigned").step_from.as_deref(), by_title("todo assigned").last_actor.as_deref()), (1, Some("ember"), Some("lens")));
+        assert_eq!((by_title("todo shared").step_from.as_deref(), by_title("todo shared").last_actor.as_deref()), (Some("user"), None));
+        assert_eq!(by_title("doing taken").last_actor.as_deref(), Some("nexus"));
+        assert_eq!(by_title("doing untaken").last_actor.as_deref(), Some("forge"));
+        // Latest comment from the 6 AGENTS wins over assigned_to (ignores "me").
+        assert_eq!(by_title("review esc").last_actor.as_deref(), Some("lens"));
+        assert_eq!(by_title("review plain").last_actor.as_deref(), Some("kai"));
+        assert_eq!(by_title("human task").human, true);
+        assert!(s.available_todo_for(Some(pid), "lens").unwrap().iter().any(|t| t.title == "todo assigned"));
+        assert!(s.available_todo_for(Some(pid), "ember").unwrap().iter().any(|t| t.title == "child task"));
+        assert!(!s.available_todo_for(Some(pid), "ember").unwrap().iter().any(|t| t.title == "parent task"));
+    }
+
+    #[test]
+    fn step10d_filters_and_human_reassign_preserves_last_actor() {
+        let (_dir, s) = store();
+        let p = s.create_project("flt", "", None).unwrap();
+        let t = s
+            .create_task_in(
+                p.id,
+                "Filter check",
+                TaskPatch { created_by: Some("ember".into()), assigned_to: Some("lens".into()), ..Default::default() },
+            )
+            .unwrap();
+        s.next_task_matching(Some(p.id), "", Some("lens")).unwrap().unwrap();
+        s.handoff_task(t.id, "lens", "kai", "Handing over", None).unwrap();
+        // `from:` matches created_by OR step_from.
+        assert_eq!(s.search("from:ember", None).unwrap().len(), 1);
+        assert_eq!(s.search("from:lens", None).unwrap().len(), 1);
+        assert_eq!(s.search("step:2", None).unwrap().len(), 1);
+        assert_eq!(s.search("step:>=2", None).unwrap().len(), 1);
+        assert!(s.search("step:1", None).unwrap().is_empty());
+        // Human web reassign sets step_from = "user", resets auto_hops = 0, preserves last_actor = "lens".
+        let reassigned = s.update_task(t.id, TaskPatch { assigned_to: Some("nexus".into()), ..Default::default() }).unwrap();
+        assert_eq!(reassigned.step_from.as_deref(), Some("user"));
+        assert_eq!(reassigned.last_actor.as_deref(), Some("lens"));
+        assert_eq!(reassigned.auto_hops, 0);
     }
 }

@@ -37,10 +37,11 @@ macro_rules! instructions {
             $whose,
             " machine, for all their projects. Tasks look like api#12. ",
             $project,
-            " Keep it current unasked: doing when you start a task, comments on what you did, review when you \
-             finish or get stuck, url for a PR you opened. Move to review with update_task's comment saying how \
-             to resume this session, and escalated if you need the user. Leave done and human tasks to the user. \
-             Link files as [name](file:///path)."
+            " Keep it current unasked using three verbs: claim with next_task (never bypass with update_task status=doing), \
+             hand off to another agent with handoff_task (or update_task with status=todo and assigned_to=<agent>; never use review for agent handoffs), \
+             and escalate/ask the user with escalate_task (or update_task status=review, escalated=true). \
+             Use status=review (no escalated, keeping your assigned_to) only when done and waiting for the user to accept/close. \
+             Use url for a PR you opened. Leave done and human tasks to the user. Link files as [name](file:///path)."
         )
     };
 }
@@ -353,7 +354,7 @@ struct UpdateTaskArgs {
     title: Option<String>,
     /// Markdown.
     description: Option<String>,
-    /// Column, like review.
+    /// Column (`todo`, `review`, `done`). Claim into `doing` with `next_task`; hand off to another agent with `handoff_task` (or `status="todo"` + `assigned_to`); ask the user with `escalate_task` (or `status="review"`, `escalated=true`).
     status: Option<String>,
     /// Slug to move it to.
     project: Option<String>,
@@ -367,9 +368,9 @@ struct UpdateTaskArgs {
     url: Option<String>,
     /// Tasks it waits on, like api#12; "" clears.
     waits_on: Option<String>,
-    /// Saved with the change, or not at all; up to 16 KiB. To hand off: Completed, Remaining, Verified, Next step.
+    /// Saved with the change, or not at all; up to 16 KiB. Include Completed / Remaining / Verified / Next step. For agent-to-agent handoff, prefer `handoff_task` (or pass `status="todo"` and `assigned_to`).
     comment: Option<String>,
-    /// Asks the user to look; the task's next move clears it.
+    /// Asks the user to look (Human Review); only the user on the web can reopen an escalated task via comment.
     escalated: Option<bool>,
     /// Canonical agent id to assign the task to; "" clears.
     assigned_to: Option<String>,
@@ -386,8 +387,33 @@ struct AddCommentArgs {
     id: TaskKey,
     /// Markdown.
     body: String,
-    /// Defaults to your client's name.
+    /// Ignored: comments are always attributed to your authenticated MCP client name (default `"agent"`).
+    #[allow(dead_code)]
     author: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct HandoffTaskArgs {
+    /// Like api#12.
+    #[schemars(with = "String")]
+    id: TaskKey,
+    /// Target canonical agent id (must differ from caller).
+    next_to: String,
+    /// Required handoff note (Completed / Remaining / Verified / Next step), up to 16 KiB.
+    comment: String,
+    /// Optional PR/reference URL to save atomically.
+    url: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EscalateTaskArgs {
+    /// Like api#12.
+    #[schemars(with = "String")]
+    id: TaskKey,
+    /// Required question or blocker summary for the user, up to 16 KiB.
+    comment: String,
+    /// Optional PR/reference URL to save atomically.
+    url: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -624,7 +650,7 @@ impl Kanzo {
         Ok(self.run_for(&context.extensions, move |ctx, store| create_task(ctx, store, args, created_by)).await)
     }
 
-    #[tool(description = "Change the fields you pass.")]
+    #[tool(description = "Change the fields you pass. Use next_task to claim into doing, handoff_task for agent handoffs, and escalate_task to ask the user.")]
     async fn update_task(
         &self,
         Parameters(args): Parameters<UpdateTaskArgs>,
@@ -636,8 +662,12 @@ impl Kanzo {
             .run(move |_, store| {
                 let before = args.id.find(store)?;
                 let status = args.status.map(|s| s.trim().to_ascii_lowercase());
-                // Moving a task into doing takes it.
-                let taken_by = client.filter(|_| status.as_deref() == Some("doing") && before.status != "doing");
+                // MCP agents must claim via `next_task` so doing transitions stay atomic and assignee-checked.
+                if status.as_deref() == Some("doing") && before.status != "doing" {
+                    return Err(store::Error::Invalid(
+                        "use next_task (with project and filter id:<n>) to claim a task into doing".into(),
+                    ));
+                }
                 let project = args.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
                 let project_id = project.map(|p| store.find_project(p)).transpose()?.map(|p| p.id);
                 // A comment that is present but empty or too long is refused, with the rest of the update.
@@ -652,7 +682,7 @@ impl Kanzo {
                     if args.assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
                         return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
                     }
-                    let res = store.update_task_fanout(
+                    let res = store.update_task_fanout_as(
                         before.id,
                         TaskPatch {
                             title: args.title,
@@ -665,17 +695,18 @@ impl Kanzo {
                             url: args.url,
                             waits_on: args.waits_on,
                             escalated: args.escalated,
-                            taken_by,
+                            taken_by: None,
                             created_by: None,
                             assigned_to: None,
                             parent_id,
                         },
                         &many,
                         comment,
+                        Some(&author),
                     )?;
                     (res.parent, res.children, res.created)
                 } else {
-                    let after = store.update_task_with_comment(
+                    let after = store.update_task_with_comment_as(
                         before.id,
                         TaskPatch {
                             title: args.title,
@@ -688,12 +719,13 @@ impl Kanzo {
                             url: args.url,
                             waits_on: args.waits_on,
                             escalated: args.escalated,
-                            taken_by,
+                            taken_by: None,
                             created_by: None,
                             assigned_to: args.assigned_to,
                             parent_id,
                         },
                         comment,
+                        Some(&author),
                     )?;
                     (after, Vec::new(), Vec::new())
                 };
@@ -715,24 +747,89 @@ impl Kanzo {
                 if noted {
                     let _ = write!(out, "\nComment added as {author}.");
                 }
+                if after.status == "review" {
+                    out.push_str(
+                        "\nNote: \"review\" waits on the user and wakes no agent. To hand off to another agent, use handoff_task (or update_task with status=\"todo\" and assigned_to=\"<agent>\").",
+                    );
+                }
                 Ok(out)
             })
             .await)
     }
 
-    #[tool(description = "Comment on a task, like to report progress.")]
+    #[tool(description = "Atomically hand a task off to another agent (moves to todo, increments step_seq, records step_from/last_actor, trips circuit breaker to review+escalated after 6 auto hops).")]
+    async fn handoff_task(
+        &self,
+        Parameters(args): Parameters<HandoffTaskArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = client_name(&context).unwrap_or_else(|| "agent".into());
+        Ok(self
+            .run(move |_, store| {
+                let before = args.id.find(store)?;
+                let res = store.handoff_task(before.id, &caller, &args.next_to, &args.comment, args.url.as_deref())?;
+                let t = res.task;
+                let from = t.step_from.as_deref().unwrap_or(&caller);
+                let to = t.assigned_to.as_deref().unwrap_or(&args.next_to);
+                if res.escalated_by_limit {
+                    Ok(format!(
+                        "Auto-handoff limit ({}) reached on {} at Step {} ({from} -> {to}); escalated to review for user decision.",
+                        store::MAX_AUTO_HANDOFFS,
+                        t.key(),
+                        t.step_seq
+                    ))
+                } else {
+                    Ok(format!(
+                        "Handed off {} (Step {}: {from} -> {to}, status: {}, auto_hops: {}).",
+                        t.key(),
+                        t.step_seq,
+                        t.status,
+                        t.auto_hops
+                    ))
+                }
+            })
+            .await)
+    }
+
+    #[tool(description = "Atomically escalate a task to Human Review (status=review, escalated=true), pinning the holder before leaving doing.")]
+    async fn escalate_task(
+        &self,
+        Parameters(args): Parameters<EscalateTaskArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = client_name(&context).unwrap_or_else(|| "agent".into());
+        Ok(self
+            .run(move |_, store| {
+                let before = args.id.find(store)?;
+                let after = store.escalate_task(before.id, &caller, &args.comment, args.url.as_deref())?;
+                let holder = after.assigned_to.as_deref().unwrap_or("shared");
+                Ok(format!(
+                    "Escalated {} to review (escalated=true, assigned_to={holder}, last_actor={}).",
+                    after.key(),
+                    after.last_actor.as_deref().unwrap_or(&caller)
+                ))
+            })
+            .await)
+    }
+
+    #[tool(description = "Comment on a task (progress or clarification). Always attributed to your authenticated MCP client name; never opens escalated review tasks.")]
     async fn add_comment(
         &self,
         Parameters(args): Parameters<AddCommentArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let client = client_name(&context);
-        let author = args.author.filter(|a| !a.trim().is_empty()).or(client).unwrap_or_else(|| "agent".into());
+        // Ignore self-reported args.author to prevent spoofing human identity ("me"/"user").
+        let author = client_name(&context).unwrap_or_else(|| "agent".into());
         Ok(self
             .run(move |_, store| {
                 let task = args.id.find(store)?;
-                store.add_comment(task.id, &author, &args.body, &[])?;
-                Ok(format!("Comment added to {} as {author}.", task.key()))
+                store.add_comment_from_agent(task.id, &author, &args.body, &[])?;
+                let after = store.get_task(task.id)?;
+                if task.status != after.status {
+                    Ok(format!("Comment added to {} as {author} ({} -> {}).", after.key(), task.status, after.status))
+                } else {
+                    Ok(format!("Comment added to {} as {author}.", task.key()))
+                }
             })
             .await)
     }
@@ -962,6 +1059,11 @@ fn task_line(out: &mut String, t: &Task, hidden: &[String], doing_ago: Option<i6
     if let Some(to) = &t.assigned_to {
         let _ = write!(out, " | Assigned to: {to}");
     }
+    if t.step_seq > 1 {
+        let from = t.step_from.as_deref().unwrap_or("user");
+        let to = t.assigned_to.as_deref().unwrap_or("shared");
+        let _ = write!(out, " | Step {}: {from} -> {to}", t.step_seq);
+    }
     if let Some(pid) = t.parent_id {
         let _ = write!(out, " | Parent: {}#{pid}", t.project);
     }
@@ -1052,6 +1154,14 @@ fn task_detail(ctx: &Ctx, store: &Store, t: &Task) -> store::Result<String> {
     }
     if let Some(to) = &t.assigned_to {
         let _ = write!(out, "\nAssigned to: {to}");
+    }
+    if t.step_seq > 1 {
+        let from = t.step_from.as_deref().unwrap_or("user");
+        let to = t.assigned_to.as_deref().unwrap_or("shared");
+        let _ = write!(out, "\nStep {}: {from} -> {to}", t.step_seq);
+    }
+    if let Some(last) = &t.last_actor {
+        let _ = write!(out, "\nLast worked by: {last}");
     }
     if let Some(pid) = t.parent_id
         && let Some(parent) = store.parent_link(pid)?
@@ -1339,11 +1449,12 @@ mod tests {
             assert!(call("list_tasks", json!({ "project": "api" })).await.contains("Then this (waits on #1)"));
             assert!(call("get_task", json!({ "id": "api#2" })).await.contains("status: todo (waits on #1)"));
 
-            call("update_task", json!({ "id": "api#1", "status": "doing" })).await;
+            call("next_task", json!({ "project": "api", "filter": "id:1" })).await;
             let next = call("next_task", json!({ "project": "api" })).await;
             assert_eq!(next, "Nothing ready in todo for api: 1 task waits on others.");
-            let moved = call("update_task", json!({ "id": "api#2", "status": "doing" })).await;
-            assert_eq!(moved, "Updated api#2, todo -> doing: Then this (waits on #1)");
+            let refused = call("update_task", json!({ "id": "api#2", "status": "doing" })).await;
+            assert!(refused.contains("use next_task"), "{refused}");
+            home.store().unwrap().move_task(2, "doing", None).unwrap();
             let next = call("next_task", json!({ "project": "api" })).await;
             assert_eq!(next, "Nothing in todo for api.");
 
@@ -1366,10 +1477,11 @@ mod tests {
                 if result["isError"] == true { format!("Error: {text}") } else { text.to_string() }
             };
 
-            let moved = call("update_task", json!({ "id": task.key(), "project": "web", "status": "doing" })).await;
-            assert_eq!(moved, "Updated api#1 -> web#1, todo -> doing: Ship it");
+            let moved = call("update_task", json!({ "id": task.key(), "project": "web" })).await;
+            assert_eq!(moved, "Updated api#1 -> web#1: Ship it");
             let saved = home.store().unwrap().get_task(task.id).unwrap();
-            assert_eq!((saved.key(), saved.status.as_str()), ("web#1".into(), "doing"));
+            assert_eq!((saved.key(), saved.status.as_str()), ("web#1".into(), "todo"));
+            home.store().unwrap().move_task(task.id, "doing", None).unwrap();
             assert_eq!(call("get_task", json!({ "id": "api#1" })).await, "Error: no task api#1 (#1 is web#1)");
 
             // An unknown project refuses the whole update, and says which projects there are.
@@ -1443,13 +1555,19 @@ mod tests {
             let listed = agent.send(list).await.unwrap();
             assert!(text(&listed).contains("api#1 [doing by claude-code] Ship it"), "{listed}");
 
-            // Handed back, it's no one's; moved into doing with update_task, it's the caller's.
+            // Handed back, it's no one's; MCP update_task cannot bypass next_task to enter doing.
             let back = json!({ "id": task.key(), "status": "todo" });
             agent.send(call_message("update_task", back, stateless(Some("claude-code")))).await.unwrap();
             assert_eq!(home.store().unwrap().get_task(task.id).unwrap().taken_by, None);
-            let again = json!({ "id": task.key(), "status": "doing" });
-            agent.send(call_message("update_task", again, stateless(Some("codex")))).await.unwrap();
-            assert_eq!(home.store().unwrap().get_task(task.id).unwrap().taken_by.as_deref(), Some("codex"));
+            let bypassed = json!({ "id": task.key(), "status": "doing" });
+            let err = agent.send(call_message("update_task", bypassed, stateless(Some("codex")))).await.unwrap();
+            assert_eq!(err["result"]["isError"], true, "{err}");
+            assert_eq!(home.store().unwrap().get_task(task.id).unwrap().taken_by, None);
+            // Claiming via next_task records the caller and last_actor.
+            agent.send(call_message("next_task", json!({ "project": "api" }), stateless(Some("codex")))).await.unwrap();
+            let claimed = home.store().unwrap().get_task(task.id).unwrap();
+            assert_eq!(claimed.taken_by.as_deref(), Some("codex"));
+            assert_eq!(claimed.last_actor.as_deref(), Some("codex"));
         });
     }
 
@@ -1461,7 +1579,10 @@ mod tests {
             let args = json!({ "id": task.key(), "status": "review", "escalated": true, "comment": HANDOFF });
             let reply = agent.send(call_message("update_task", args, stateless(Some("claude-code")))).await.unwrap();
             assert_eq!(reply["result"]["isError"], false, "{reply}");
-            assert_eq!(text(&reply), "Updated api#1, todo -> review: Ship it\nComment added as claude-code.");
+            assert_eq!(
+                text(&reply),
+                "Updated api#1, todo -> review: Ship it\nComment added as claude-code.\nNote: \"review\" waits on the user and wakes no agent. To hand off to another agent, use handoff_task (or update_task with status=\"todo\" and assigned_to=\"<agent>\")."
+            );
 
             // What a restarted board reads back, and an agent that asks.
             let store = home.store().unwrap();
@@ -1492,14 +1613,20 @@ mod tests {
         block_on(async {
             let (dir, home, task) = board();
             let mut agent = Agent::start(home.clone(), dir.path());
+            // MCP update_task refuses bypassing next_task to enter doing.
             let args = json!({ "id": task.key(), "status": "doing" });
             let reply = agent.send(call_message("update_task", args, stateless(None))).await.unwrap();
-            assert_eq!(text(&reply), "Updated api#1, todo -> doing: Ship it");
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert!(text(&reply).contains("use next_task"), "{reply}");
+            home.store().unwrap().move_task(task.id, "doing", None).unwrap();
 
-            // A null comment is no comment.
+            // A null comment is no comment; review reply includes the reminder note.
             let args = json!({ "id": task.key(), "status": "review", "comment": null });
             let reply = agent.send(call_message("update_task", args, stateless(None))).await.unwrap();
-            assert_eq!(text(&reply), "Updated api#1, doing -> review: Ship it");
+            assert_eq!(
+                text(&reply),
+                "Updated api#1, doing -> review: Ship it\nNote: \"review\" waits on the user and wakes no agent. To hand off to another agent, use handoff_task (or update_task with status=\"todo\" and assigned_to=\"<agent>\")."
+            );
             assert!(authors(&home, &task).is_empty());
         });
     }
@@ -1591,7 +1718,10 @@ mod tests {
 
             let args = json!({ "id": task.key(), "status": "review", "escalated": true, "comment": HANDOFF });
             let reply = agent.send(call_message("update_task", args, stateless(None))).await.unwrap();
-            assert_eq!(text(&reply), "Updated api#2, todo -> review: Then this\nComment added as agent.");
+            assert_eq!(
+                text(&reply),
+                "Updated api#2, todo -> review: Then this\nComment added as agent.\nNote: \"review\" waits on the user and wakes no agent. To hand off to another agent, use handoff_task (or update_task with status=\"todo\" and assigned_to=\"<agent>\")."
+            );
             let get = call_message("get_task", json!({ "id": task.key() }), stateless(None));
             let shown = agent.send(get).await.unwrap();
             let shown = text(&shown);
@@ -1654,8 +1784,8 @@ mod tests {
     #[test]
     fn update_task_takes_an_optional_comment_and_escalation_and_the_tool_list_keeps_ten_tools() {
         let router = Kanzo::tools();
-        // 10 original tools + release_stale.
-        assert_eq!(router.map.len(), 11);
+        // 10 original tools + release_stale + handoff_task + escalate_task.
+        assert_eq!(router.map.len(), 13);
         let route = router.map.values().find(|r| r.attr.name == "update_task").unwrap();
         let schema = &route.attr.input_schema;
         assert_eq!(schema["properties"]["comment"]["type"], "string");
@@ -1758,7 +1888,9 @@ mod tests {
                 .unwrap();
             let lens = text(&lens);
             assert!(lens.starts_with("Moved to doing:\napi#2 For Lens"), "{lens}");
-            assert!(lens.contains("\nAssigned to: lens\nFrom: khai"), "{lens}");
+            assert!(lens.contains("\nAssigned to: lens\n"), "{lens}");
+            assert!(lens.contains("\nLast worked by: lens\n"), "{lens}");
+            assert!(lens.contains("\nFrom: khai"), "{lens}");
 
             // Clearing assigned_to via update_task leaves created_by intact.
             agent
@@ -1841,9 +1973,9 @@ mod tests {
             let rel2 = agent.send(call_message("release_stale", json!({}), stateless(Some("monitor")))).await.unwrap();
             assert_eq!(text(&rel2), "No stale doing tasks.");
 
-            // Task entered doing via update_task with unnamed client (taken_by = NULL): no "by none".
+            // Task entered doing via next_task with unnamed client (taken_by = NULL): no "by none".
             agent
-                .send(call_message("update_task", json!({ "id": "api#1", "status": "doing" }), stateless(None)))
+                .send(call_message("next_task", json!({ "project": "api", "filter": "id:1" }), stateless(None)))
                 .await
                 .unwrap();
             let listed_anon = agent
@@ -2165,7 +2297,14 @@ mod tests {
             let (_, _, body) = post_http(
                 host_port,
                 &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "khai")],
-                call_stateful("update_task", json!({ "id": "api#2", "status": "doing", "comment": "starting" })),
+                call_stateful("next_task", json!({ "project": "api", "filter": "id:2" })),
+            )
+            .await;
+            assert!(text(&jsonrpc_from_http(&body)).contains("taken by khai"), "{body}");
+            let (_, _, body) = post_http(
+                host_port,
+                &[("mcp-session-id", &session_id), ("X-Kanzo-Agent", "khai")],
+                call_stateful("update_task", json!({ "id": "api#2", "comment": "starting" })),
             )
             .await;
             assert!(text(&jsonrpc_from_http(&body)).contains("as khai"), "{body}");
@@ -2453,6 +2592,76 @@ mod tests {
             .await
             .unwrap();
             assert!(cli_out.contains("Subtasks (2):") && cli_out.contains("khai") && cli_out.contains("ember"), "{cli_out}");
+        });
+    }
+
+    #[test]
+    fn step10d_mcp_handoff_escalate_spoof_guard_and_display() {
+        block_on(async {
+            let (dir, home, task) = board();
+            let store = home.store().unwrap();
+            store.update_task(task.id, TaskPatch { assigned_to: Some("lens".into()), ..Default::default() }).unwrap();
+            let mut agent = Agent::start(home.clone(), dir.path());
+
+            // Claim via next_task, then handoff_task -> Step 2: lens -> ember.
+            let claimed = agent
+                .send(call_message("next_task", json!({ "project": "api", "filter": "id:1" }), stateless(Some("lens"))))
+                .await
+                .unwrap();
+            assert!(text(&claimed).contains("status: doing, taken by lens"), "{claimed}");
+            let ho = agent
+                .send(call_message(
+                    "handoff_task",
+                    json!({ "id": "api#1", "next_to": "ember", "comment": "Please verify import" }),
+                    stateless(Some("lens")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(ho["result"]["isError"], false, "{ho}");
+            assert!(text(&ho).contains("Step 2: lens -> ember"), "{ho}");
+
+            // list_tasks and get_task show Step 2 line and Last worked by.
+            let listed = agent
+                .send(call_message("list_tasks", json!({ "project": "api" }), stateless(Some("ember"))))
+                .await
+                .unwrap();
+            assert!(text(&listed).contains("Step 2: lens -> ember"), "{listed}");
+            let detail = agent
+                .send(call_message("get_task", json!({ "id": "api#1" }), stateless(Some("ember"))))
+                .await
+                .unwrap();
+            assert!(text(&detail).contains("\nStep 2: lens -> ember"), "{detail}");
+            assert!(text(&detail).contains("\nLast worked by: lens"), "{detail}");
+
+            // Ember claims and escalates via escalate_task.
+            agent
+                .send(call_message("next_task", json!({ "project": "api", "filter": "id:1" }), stateless(Some("ember"))))
+                .await
+                .unwrap();
+            let esc = agent
+                .send(call_message(
+                    "escalate_task",
+                    json!({ "id": "api#1", "comment": "Need user approval" }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(esc["result"]["isError"], false, "{esc}");
+            assert!(text(&esc).contains("assigned_to=ember"), "{esc}");
+
+            // Spoofed add_comment author="me" records real caller ("ember") and does NOT reopen escalated task.
+            let spoof = agent
+                .send(call_message(
+                    "add_comment",
+                    json!({ "id": "api#1", "author": "me", "body": "Trying spoof" }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(text(&spoof), "Comment added to api#1 as ember.");
+            let saved = store.get_task(task.id).unwrap();
+            assert_eq!((saved.status.as_str(), saved.escalated), ("review", true));
+            assert_eq!(store.list_comments(task.id).unwrap().last().unwrap().author, "ember");
         });
     }
 }
