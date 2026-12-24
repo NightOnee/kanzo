@@ -1090,6 +1090,17 @@ function parentChip(t) {
   return t.parent_id ? el("span", { class: "parent-chip" }, tr("Parent #{0}", t.parent_id)) : null;
 }
 
+function cloneChip(t) {
+  if (!t.clone_group) return null;
+  const tasks = (state.board && state.board.tasks) || [];
+  const peers = tasks.filter((x) => x.clone_group === t.clone_group).sort((a, b) => a.id - b.id);
+  const idx = peers.findIndex((x) => x.id === t.id);
+  const label = idx >= 0 && peers.length > 0
+    ? tr("Clone group {0} · {1}/{2}", t.clone_group, idx + 1, peers.length)
+    : tr("Clone group {0} · {1}/{2}", t.clone_group, 1, 1);
+  return el("span", { class: "clone-chip", title: t.clone_group }, label);
+}
+
 function stepChip(t) {
   if (!t.step_seq || t.step_seq <= 1) return null;
   const from = t.step_from || "user";
@@ -1244,7 +1255,7 @@ function card(t, showProject, row) {
       el("span", { class: "num", title: tr("Copy {0}", key(t)), onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
         showProject ? el("span", { class: "dot", style: `background:${projectColor(t.project)}` }) : null, `#${t.id}`)),
     row ? null : escalated,
-    ...summary(t, stepChip(t), takenChip(t), waitChip(t), urlChip(t), subtasksChip(t), parentChip(t)).slice(row ? 1 : 0));
+    ...summary(t, stepChip(t), takenChip(t), waitChip(t), urlChip(t), cloneChip(t), subtasksChip(t), parentChip(t)).slice(row ? 1 : 0));
   node.addEventListener("dragstart", (e) => {
     state.dragging = t.id;
     e.dataTransfer.effectAllowed = "move";
@@ -1330,59 +1341,145 @@ const ASSIGN_UNASSIGNED = "__unassigned__";
 const ASSIGN_SHARED = "__shared__";
 let fresh = null;
 let draftTask = null;
+let confirmingDraft = false;
 
 async function newTask(status) {
-  const { projects, statuses = [] } = state.board;
+  const { projects } = state.board;
   if (!projects.length) { toast(tr("Create a project first")); return; }
   leavePanelField();
-  finalizeDraft();
   dropFresh();
   const last = localStorageGet("kanzo.newTaskProject");
   const project = state.project !== "all" ? state.project
     : projects.some((p) => p.slug === last) ? last : projects[0].slug;
-  const hasBacklog = statuses.includes("backlog");
-  const wantsTodo = !status || status === "todo";
-  // Keep new web drafts out of todo until the user explicitly picks an agent or shared work.
-  const createStatus = wantsTodo && hasBacklog ? "backlog" : status;
+  // Create as a machine-readable draft regardless of whether the board enables backlog.
+  // Agents cannot see or claim it until the user explicitly clicks Confirm.
+  const createStatus = status || "todo";
   try {
-    const task = await api("POST", "/tasks", { project, title: NEW_TITLE, status: createStatus });
+    const task = await api("POST", "/tasks", { project, title: NEW_TITLE, status: createStatus, draft: true });
     draftTask = {
       id: task.id,
-      promoteToTodo: wantsTodo && hasBacklog,
       assignedChoice: "unassigned",
-      statusTouched: false,
+      cloneGroup: null,
+      cloneIds: [],
+      cloneAgents: [],
     };
-    await openTask(task.id);
     fresh = task.id;
+    await openTask(task.id);
     loadBoard();
     $("#p-title").focus({ preventScroll: true });
     $("#p-title").select();
   } catch (err) { toast(err.message); }
 }
 
-function finalizeDraft(exceptId = null) {
-  if (!draftTask || draftTask.id === exceptId) return;
-  const d = draftTask;
-  draftTask = null;
-  if (fresh === d.id) return;
-  if (!d.promoteToTodo || d.statusTouched || d.assignedChoice === "unassigned") return;
-  const fields = {
-    status: "todo",
-    assigned_to: d.assignedChoice === "shared" ? "" : d.assignedChoice,
-  };
-  api("PATCH", `/tasks/${d.id}`, fields).then(loadBoard, (err) => toast(err.message));
+function isParentTask(task) {
+  return Boolean(task && ((task.children_total || 0) > 0 || (task.missing_children || 0) > 0));
+}
+
+function hasDraftClones() {
+  return Boolean(draftTask && draftTask.cloneIds && draftTask.cloneIds.length > 1);
+}
+
+function draftDeleteIds(d = draftTask) {
+  if (!d) return [];
+  return d.cloneIds && d.cloneIds.length > 1 ? [...new Set([d.id, ...d.cloneIds])] : [d.id];
+}
+
+function updateDraftUi(task, isParent = isParentTask(task)) {
+  const bar = $("#p-draft-bar");
+  const btn = $("#p-confirm");
+  const hint = $("#p-confirm-hint");
+  const statusEl = $("#p-draft-status");
+  if (!bar || !btn || !hint || !statusEl) return;
+  const isDraft = Boolean(task && task.draft && draftTask && draftTask.id === task.id);
+  bar.hidden = !isDraft;
+  if (!isDraft) return;
+  const cloned = hasDraftClones();
+  const canConfirm = isParent || cloned || draftTask.assignedChoice !== "unassigned";
+  statusEl.textContent = cloned
+    ? tr("Draft — {0} clones ({1}) — agents cannot see them yet", draftTask.cloneIds.length, draftTask.cloneAgents.join(", "))
+    : tr("Draft — agents cannot see this task yet");
+  btn.textContent = tr("Confirm");
+  btn.disabled = !canConfirm || confirmingDraft;
+  hint.textContent = tr("Choose an agent or Anyone (shared) to confirm");
+  hint.hidden = canConfirm;
+}
+
+async function confirmDraft() {
+  if (!panelTask || !draftTask || draftTask.id !== panelTask.id || confirmingDraft) return;
+  const isParent = isParentTask(panelTask);
+  const cloned = hasDraftClones();
+  if (!isParent && !cloned && draftTask.assignedChoice === "unassigned") {
+    updateDraftUi(panelTask, isParent);
+    return;
+  }
+  const id = panelTask.id;
+  const fields = { draft: false };
+  const titleVal = $("#p-title").value.trim();
+  if (titleVal) fields.title = titleVal;
+  fields.description = $("#p-desc").value;
+  fields.tags = cleanTags($("#p-tags").value).join(", ");
+  fields.url = $("#p-url").value.trim();
+  fields.waits_on = $("#p-waits").value.replace(/[,\s]+$/, "");
+  fields.priority = $("#p-priority").value;
+  fields.human = $("#p-human").checked;
+  fields.status = $("#p-status").value;
+  if (!isParent && !cloned) {
+    fields.assigned_to = draftTask.assignedChoice === "shared" ? "" : draftTask.assignedChoice;
+  }
+  confirmingDraft = true;
+  $("#p-confirm").disabled = true;
+  try {
+    await api("PATCH", `/tasks/${id}`, fields);
+    if (draftTask && draftTask.id === id) draftTask = null;
+    if (fresh === id) fresh = null;
+    confirmingDraft = false;
+    closeTask();
+    loadBoard();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    confirmingDraft = false;
+    if (panelTask && panelTask.id === id) updateDraftUi(panelTask);
+  }
 }
 
 function dropFresh() {
+  if (draftTask) {
+    const ids = draftDeleteIds(draftTask);
+    const primary = draftTask.id;
+    if (fresh === primary) fresh = null;
+    draftTask = null;
+    for (const id of ids) drafts.delete(id);
+    if (ids.length > 1) {
+      api("POST", "/tasks/bulk", { ids, delete: true }).then(loadBoard, () => {});
+    } else {
+      api("DELETE", `/tasks/${primary}`).then(loadBoard, () => {});
+    }
+    return;
+  }
   if (!fresh) return;
   const id = fresh;
   fresh = null;
-  if (draftTask && draftTask.id === id) draftTask = null;
+  drafts.delete(id);
   api("DELETE", `/tasks/${id}`).then(loadBoard, () => {});
 }
 
 // A reload or a closed tab may never blur the field being typed in.
 window.addEventListener("pagehide", () => {
+  if (draftTask) {
+    const ids = draftDeleteIds(draftTask);
+    if (ids.length > 1) {
+      fetch(`${base()}/api/tasks/bulk`, {
+        method: "POST",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, delete: true }),
+      });
+    } else {
+      fetch(`${base()}/api/tasks/${draftTask.id}`, { method: "DELETE", keepalive: true });
+    }
+    return;
+  }
   const active = document.activeElement;
   const fields = !panelTask ? null
     : active === $("#p-desc") && active.value.trim() !== panelTask.description ? { description: active.value }
@@ -1390,19 +1487,8 @@ window.addEventListener("pagehide", () => {
     : null;
   if (fields) {
     fresh = null;
-  }
-  let patch = fields ? { ...fields } : null;
-  if (draftTask && panelTask && draftTask.id === panelTask.id && fresh !== draftTask.id
-      && draftTask.promoteToTodo && !draftTask.statusTouched && draftTask.assignedChoice !== "unassigned") {
-    patch = {
-      ...(patch || {}),
-      status: "todo",
-      assigned_to: draftTask.assignedChoice === "shared" ? "" : draftTask.assignedChoice,
-    };
-  }
-  if (patch && panelTask) {
     fetch(`${base()}/api/tasks/${panelTask.id}`, { method: "PATCH", keepalive: true,
-                                          headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+                                          headers: { "Content-Type": "application/json" }, body: JSON.stringify(fields) });
   }
   if (fresh) fetch(`${base()}/api/tasks/${fresh}`, { method: "DELETE", keepalive: true });
 });
@@ -1479,8 +1565,7 @@ async function openTask(id) {
   if (state.menu === PROJECT_PICK_MENU) closeMenu();
   clearSelection();
   leavePanelField();
-  finalizeDraft(id);
-  if (fresh !== id) dropFresh();
+  if (fresh !== id && (!draftTask || draftTask.id !== id)) dropFresh();
   state.task = id;
   document.querySelectorAll(".card.open").forEach((c) => c.classList.remove("open"));
   document.querySelector(`.card[data-id="${id}"]`)?.classList.add("open");
@@ -1502,11 +1587,11 @@ function leavePanelField() {
 
 function closeTask() {
   if (state.menu === PROJECT_PICK_MENU) closeMenu();
-  leavePanelField();
-  finalizeDraft();
+  if (!draftTask) leavePanelField();
   dropFresh();
   state.task = null;
   panelTask = null;
+  updateDraftUi(null);
   updateHash();
   panel.classList.remove("shown");
   panel.setAttribute("aria-hidden", "true");
@@ -1526,7 +1611,7 @@ async function refreshTask() {
   // Another task may have taken the panel meanwhile.
   if (state.task !== id) return;
   // A board on an older version sends neither list.
-  const { task, comments, images, waits_on = [], blocks = [], parent = null, children = [] } = data;
+  const { task, comments, images, waits_on = [], blocks = [], parent = null, children = [], clones = [] } = data;
   panelTask = task;
   panelWaits = waits_on.map(key).join(", ");
   $("#p-key").textContent = key(task);
@@ -1547,7 +1632,28 @@ async function refreshTask() {
   const assigned = $("#p-assigned");
   const agents = (state.board && state.board.agents) || [];
   const current = task.assigned_to || "";
-  const isDraft = Boolean(draftTask && draftTask.id === task.id);
+  const isParent = children.length > 0 || (task.missing_children || 0) > 0;
+  const cloneIds = clones.map((c) => c.id);
+  const cloneAgents = clones.map((c) => c.assigned_to).filter(Boolean);
+  if (task.draft && (!draftTask || draftTask.id !== task.id)) {
+    draftTask = {
+      id: task.id,
+      assignedChoice: current || (isParent ? "shared" : "unassigned"),
+      cloneGroup: task.clone_group || null,
+      cloneIds,
+      cloneAgents,
+    };
+    fresh = task.id;
+  } else if (task.draft && draftTask && draftTask.id === task.id) {
+    draftTask.cloneGroup = task.clone_group || null;
+    draftTask.cloneIds = cloneIds;
+    draftTask.cloneAgents = cloneAgents;
+    if (current) draftTask.assignedChoice = current;
+  } else if (!task.draft && draftTask && draftTask.id === task.id) {
+    draftTask = null;
+  }
+  const isDraft = Boolean(task.draft && draftTask && draftTask.id === task.id);
+  const draftCloned = isDraft && cloneIds.length > 1;
   const extra = current && !agents.some((a) => a.id === current) ? current : "";
   const sig = JSON.stringify([isDraft, agents, extra]);
   if (assigned.dataset.sig !== sig) {
@@ -1568,31 +1674,53 @@ async function refreshTask() {
     : current ? current
     : draftTask.assignedChoice === "shared" ? ASSIGN_SHARED
     : ASSIGN_UNASSIGNED;
-  const isParent = children.length > 0 || (task.missing_children || 0) > 0;
-  assigned.hidden = isParent;
+  assigned.hidden = isParent || draftCloned;
+  updateDraftUi(task, isParent);
   const parentNote = $("#p-assigned-parent-note");
-  parentNote.hidden = !isParent;
+  parentNote.hidden = !isParent && !draftCloned;
   if (isParent) {
     parentNote.textContent = tr("Fan-out parent ({0}/{1} done)", task.children_done || 0, task.children_total || 0);
+  } else if (draftCloned) {
+    parentNote.textContent = tr("Clones ({0}): {1}", cloneIds.length, cloneAgents.join(", "));
   }
-  const canFanout = !parent && (task.status === "todo" || isParent) && agents.length > 0;
+  const canFanout = !parent && !isParent && !["done", "closed"].includes(task.status) && agents.length > 0;
   const assignMany = $("#p-assign-many");
   assignMany.hidden = !canFanout;
   if (canFanout) {
-    const existingAgents = children.map((c) => (c.assigned_to || "").toLowerCase()).filter(Boolean);
-    const listSig = JSON.stringify([task.id, agents.map((a) => a.id), existingAgents, isParent]);
+    const groupAgents = clones.map((c) => (c.assigned_to || "").toLowerCase()).filter(Boolean);
+    const lockedAgents = groupAgents;
+    const prechecked = lockedAgents.length ? lockedAgents : (current ? [current.toLowerCase()] : []);
+    const listSig = JSON.stringify([task.id, agents.map((a) => a.id), lockedAgents, prechecked]);
     const listEl = $("#p-assign-list");
     if (listEl.dataset.sig !== listSig) {
       listEl.replaceChildren(...agents.map((a) => {
-        const locked = existingAgents.includes(a.id.toLowerCase());
+        const lower = a.id.toLowerCase();
+        const locked = lockedAgents.includes(lower);
+        const checked = prechecked.includes(lower);
         return el("label", { class: "assign-item" },
-          el("input", { type: "checkbox", value: a.id, checked: locked ? "" : null, disabled: locked ? "" : null }),
+          el("input", { type: "checkbox", value: a.id, checked: checked ? "" : null, disabled: locked ? "" : null }),
           el("span", {}, a.label));
       }));
       listEl.dataset.sig = listSig;
     }
-    $("#p-assign-many-summary").textContent = isParent ? tr("Add agents…") : tr("Assign multiple…");
+    $("#p-assign-many-summary").textContent = clones.length > 1 ? tr("Add agents…") : tr("Assign multiple…");
     updateAssignApplyLabel();
+  }
+  const cloneRow = $("#p-clone-row");
+  if (cloneRow) {
+    const showClones = Boolean(task.clone_group && clones.length > 0);
+    cloneRow.hidden = !showClones;
+    if (showClones) {
+      const idx = clones.findIndex((c) => c.id === task.id);
+      $("#p-clone-group").textContent = tr("Clone group {0} · {1}/{2}", task.clone_group, idx >= 0 ? idx + 1 : 1, clones.length);
+      $("#p-clones").replaceChildren(...clones.filter((c) => c.id !== task.id).map((c) => {
+        const who = c.assigned_to ? `${c.assigned_to} · ` : "";
+        return el("button", { type: "button", class: "tag", title: key(c), onclick: () => pick(c) },
+          statusIcon(c.status),
+          el("span", {}, key(c)),
+          el("span", { class: "child-meta" }, `${who}${tr(c.status)}`));
+      }));
+    }
   }
   $("#p-from").textContent = task.created_by ? `${task.created_by}` : "—";
   const stepRow = $("#p-step-row");
@@ -1720,7 +1848,7 @@ function fit(t) {
 
 async function patchTask(fields) {
   if (!panelTask) return;
-  if (fresh === panelTask.id) fresh = null;
+  if (fresh === panelTask.id && !(draftTask && draftTask.id === panelTask.id)) fresh = null;
   try {
     await api("PATCH", `/tasks/${panelTask.id}`, fields);
     await refreshTask();
@@ -1730,7 +1858,7 @@ async function patchTask(fields) {
 
 function cancelField(e, saved) {
   e.stopPropagation();
-  if (fresh && fresh === state.task) { closeTask(); return; }
+  if ((fresh && fresh === state.task) || (draftTask && draftTask.id === state.task)) { closeTask(); return; }
   e.target.value = saved;
   fit(e.target);
   e.target.blur();
@@ -1740,7 +1868,7 @@ function cancelField(e, saved) {
 // saves what was typed, and drops the task if nothing was.
 function leaveField(e) {
   e.stopPropagation();
-  if (fresh && fresh === state.task) closeTask();
+  if ((fresh && fresh === state.task) || (draftTask && draftTask.id === state.task)) closeTask();
   else e.target.blur();
 }
 
@@ -1777,6 +1905,7 @@ $("#p-edge").addEventListener("pointerdown", (down) => {
 });
 
 $("#p-close").addEventListener("click", closeTask);
+$("#p-confirm").addEventListener("click", confirmDraft);
 $("#p-key").addEventListener("click", () => { if (panelTask) copyKey(key(panelTask)); });
 for (const field of [$("#p-title"), $("#p-desc")]) field.addEventListener("input", () => fit(field));
 
@@ -1786,7 +1915,7 @@ $("#p-title").addEventListener("keydown", (e) => {
   else if (e.key === "Escape") cancelField(e, panelTask ? panelTask.title : "");
 });
 $("#p-title").addEventListener("blur", (e) => {
-  if (!panelTask) return;
+  if (!panelTask || e.relatedTarget === $("#p-confirm")) return;
   const v = e.target.value.trim();
   if (v && v !== panelTask.title) patchTask({ title: v });
   else { e.target.value = panelTask.title; fit(e.target); }
@@ -1797,6 +1926,7 @@ $("#p-desc").addEventListener("keydown", (e) => {
   else if (e.key === "Escape") leaveField(e);
 });
 $("#p-desc").addEventListener("blur", (e) => {
+  if (e.relatedTarget === $("#p-confirm")) return;
   if (panelTask && e.target.value.trim() !== panelTask.description) patchTask({ description: e.target.value });
   showDesc();
 });
@@ -1825,7 +1955,6 @@ $("#p-desc-view").addEventListener("mousedown", (e) => { if (e.target.closest("a
 $("#p-desc-view").addEventListener("focus", editDesc);
 
 $("#p-status").addEventListener("change", (e) => {
-  if (panelTask && draftTask && draftTask.id === panelTask.id) draftTask.statusTouched = true;
   patchTask({ status: e.target.value });
 });
 $("#p-priority").addEventListener("change", (e) => patchTask({ priority: e.target.value }));
@@ -1834,15 +1963,18 @@ $("#p-assigned").addEventListener("change", (e) => {
   if (panelTask && draftTask && draftTask.id === panelTask.id) {
     if (val === ASSIGN_UNASSIGNED) {
       draftTask.assignedChoice = "unassigned";
+      updateDraftUi(panelTask);
       if (panelTask.assigned_to) patchTask({ assigned_to: "" });
       return;
     }
     if (val === ASSIGN_SHARED) {
       draftTask.assignedChoice = "shared";
+      updateDraftUi(panelTask);
       if (panelTask.assigned_to) patchTask({ assigned_to: "" });
       return;
     }
     draftTask.assignedChoice = val;
+    updateDraftUi(panelTask);
     patchTask({ assigned_to: val });
     return;
   }
@@ -1872,11 +2004,17 @@ $("#p-assign-apply").addEventListener("click", async () => {
   if (tagsVal !== panelTask.tags.join(",")) fields.tags = tagsVal;
   const urlVal = $("#p-url").value.trim();
   if (urlVal !== (panelTask.url || "")) fields.url = urlVal;
+  const waitsVal = $("#p-waits").value.replace(/[,\s]+$/, "");
+  if (waitsVal !== panelWaits) fields.waits_on = waitsVal;
+  if ($("#p-priority").value !== priorityLabel(panelTask)) fields.priority = $("#p-priority").value;
+  if ($("#p-human").checked !== panelTask.human) fields.human = $("#p-human").checked;
   const isParent = (panelTask.children_total || 0) > 0 || (panelTask.missing_children || 0) > 0;
   if (!isParent && checked.length === 0) {
     fields.assigned_to = "";
+    if (draftTask && draftTask.id === panelTask.id) draftTask.assignedChoice = "shared";
   } else if (!isParent && checked.length === 1) {
     fields.assigned_to = checked[0];
+    if (draftTask && draftTask.id === panelTask.id) draftTask.assignedChoice = checked[0];
   } else {
     fields.assign_many = checked;
   }
@@ -1908,7 +2046,7 @@ async function attachImages(images, toComment) {
         renderPending();
       } else {
         await api("POST", `/tasks/${task}/images`, { file });
-        if (fresh === task) fresh = null;
+        if (fresh === task && !(draftTask && draftTask.id === task)) fresh = null;
       }
     }
     if (!toComment) refreshTask();
@@ -1956,7 +2094,7 @@ $("#p-tags").addEventListener("keydown", (e) => {
   else if (e.key === "Escape") leaveField(e);
 });
 $("#p-tags").addEventListener("blur", (e) => {
-  if (!panelTask) return;
+  if (!panelTask || e.relatedTarget === $("#p-confirm")) return;
   const tags = cleanTags(e.target.value);
   if (tags.join(",") !== panelTask.tags.join(",")) patchTask({ tags: tags.join(", ") });
   else e.target.value = panelTask.tags.join(", ");
@@ -1967,7 +2105,7 @@ $("#p-url").addEventListener("keydown", (e) => {
   else if (e.key === "Escape") cancelField(e, panelTask ? panelTask.url || "" : "");
 });
 $("#p-url").addEventListener("blur", (e) => {
-  if (!panelTask) return;
+  if (!panelTask || e.relatedTarget === $("#p-confirm")) return;
   const url = e.target.value.trim();
   if (url !== (panelTask.url || "")) patchTask({ url });
   else e.target.value = url;
@@ -2034,6 +2172,7 @@ $("#p-waits").addEventListener("keydown", (e) => {
 });
 $("#p-waits").addEventListener("blur", (e) => {
   closeWaits();
+  if (e.relatedTarget === $("#p-confirm")) return;
   e.target.value = e.target.value.replace(/[,\s]+$/, "");
   if (panelTask && e.target.value !== panelWaits) patchTask({ waits_on: e.target.value });
 });
@@ -2044,7 +2183,7 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
   if ((!body && !pending.length) || !panelTask) return;
   try {
     await api("POST", `/tasks/${panelTask.id}/comments`, { body, images: pending });
-    if (fresh === panelTask.id) fresh = null;
+    if (fresh === panelTask.id && !(draftTask && draftTask.id === panelTask.id)) fresh = null;
     drafts.delete(panelTask.id);
     $("#p-comment").value = "";
     pending = [];
@@ -2069,9 +2208,15 @@ $("#p-delete").addEventListener("click", async () => {
   const extra = task.comments ? tr(" and its {0}", plural(task.comments, "comment")) : "";
   if (!(await ask(tr("Delete {0}{1}? This cannot be undone.", key(task), extra)))) return;
   try {
+    const ids = draftTask && draftTask.id === task.id ? draftDeleteIds(draftTask) : [task.id];
     if (fresh === task.id) fresh = null;
     if (draftTask && draftTask.id === task.id) draftTask = null;
-    await api("DELETE", `/tasks/${task.id}`);
+    for (const id of ids) drafts.delete(id);
+    if (ids.length > 1) {
+      await api("POST", "/tasks/bulk", { ids, delete: true });
+    } else {
+      await api("DELETE", `/tasks/${task.id}`);
+    }
     closeTask();
     loadBoard();
   } catch (err) { toast(err.message); }

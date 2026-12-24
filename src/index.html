@@ -350,6 +350,15 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .panel .body { overflow-y: auto; padding: 8px max(20px, calc(50% - 430px)) 24px; display: flex; flex-direction: column; gap: 20px; flex: 1; }
 /* The body scrolls instead; without this a long task squeezes the title and textareas to nothing. */
 .panel .body > * { flex-shrink: 0; }
+.draft-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--hover);
+}
+.draft-bar[hidden] { display: none; }
+.draft-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.draft-status { font-size: 13px; font-weight: 600; color: var(--text); }
+.draft-bar .hint { font-size: 12px; color: var(--muted); }
+.draft-bar .btn[disabled] { opacity: .45; cursor: not-allowed; }
 .panel .inline {
   border: 0; background: none; padding: 6px 10px; margin: -6px -10px; border-radius: 10px;
   width: calc(100% + 20px); resize: none; overflow: hidden; display: block;
@@ -373,7 +382,7 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .links-col { display: flex; flex-direction: column; gap: 4px; }
 .warn-text { color: var(--danger); font-size: 12px; }
 .child-meta { color: var(--faint); font-size: 11px; margin-left: 4px; }
-.subtasks-chip, .parent-chip, .step-chip { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); background: var(--hover); padding: 1px 6px; border-radius: 99px; }
+.subtasks-chip, .parent-chip, .step-chip, .clone-chip { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); background: var(--hover); padding: 1px 6px; border-radius: 99px; }
 .subtasks-chip.missing { color: var(--danger); background: var(--danger-bg); }
 .props span { color: var(--text); }
 .props > [data-prop] { display: contents; }
@@ -660,6 +669,13 @@ html:not(.ready) aside { visibility: hidden; }
     <button class="ghost" id="p-close" title="Close (Esc)" aria-label="Close"><span class="icon" data-icon="close"></span></button>
   </div>
   <div class="body">
+    <div class="draft-bar" id="p-draft-bar" hidden>
+      <div class="draft-info">
+        <span class="draft-status" id="p-draft-status">Draft — agents cannot see this task yet</span>
+        <span class="hint" id="p-confirm-hint" hidden>Choose an agent or Anyone (shared) to confirm</span>
+      </div>
+      <button type="button" class="btn primary" id="p-confirm" disabled>Confirm</button>
+    </div>
     <textarea class="inline title-input" id="p-title" rows="1" spellcheck="false" placeholder="Task title"></textarea>
     <div class="props">
       Status <span><select class="field" id="p-status"></select></span>
@@ -669,6 +685,7 @@ html:not(.ready) aside { visibility: hidden; }
       <div id="p-step-row" hidden>Step <span id="p-step"></span></div>
       <div id="p-last-actor-row" hidden>Last worked by <span id="p-last-actor"></span></div>
       <div id="p-parent-row" hidden>Parent <span class="links" id="p-parent"></span></div>
+      <div id="p-clone-row" hidden>Clone group <span class="links-col"><span class="hint" id="p-clone-group"></span><span class="links" id="p-clones"></span></span></div>
       <div id="p-children-row" hidden>Subtasks <span class="links-col"><span class="links" id="p-children"></span><span class="hint warn-text" id="p-children-missing" hidden></span></span></div>
       <div data-prop="tags">Tags <span><input class="inline" id="p-tags" placeholder="Add tags, like bug, ui" autocomplete="off" spellcheck="false"></span></div>
       <div data-prop="url">URL <span><input class="inline" id="p-url" type="url" placeholder="Add a link, like a pull request" autocomplete="off" spellcheck="false"></span></div>

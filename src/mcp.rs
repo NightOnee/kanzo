@@ -81,6 +81,7 @@ async fn add_at(home: Home, folder: PathBuf, args: CreateTaskArgs) -> Result<Str
             assigned_to,
             assign_many,
             parent,
+            draft,
         } = args;
         let texts = [
             ("title", Some(title)),
@@ -101,6 +102,9 @@ async fn add_at(home: Home, folder: PathBuf, args: CreateTaskArgs) -> Result<Str
         }
         if let Some(many) = assign_many {
             args.insert("assign_many".into(), many.into());
+        }
+        if let Some(draft) = draft {
+            args.insert("draft".into(), draft.into());
         }
         let mut upstream = share::Upstream::new(host, &folder, &ctx.repos, &ctx.images);
         return upstream.call(client, "create_task", Some(args)).await;
@@ -340,10 +344,12 @@ pub struct CreateTaskArgs {
     pub waits_on: Option<String>,
     /// Canonical agent id to assign the task to (blank = shared).
     pub assigned_to: Option<String>,
-    /// Fan-out to multiple canonical agents: 0 = shared, 1 = single task, >= 2 = parent + one subtask per agent.
+    /// Assign to multiple canonical agents as independent clones: 0 = shared, 1 = single task, >= 2 = N independent tasks sharing `clone_group` (no parent task).
     pub assign_many: Option<Vec<String>>,
     /// Parent task key (like api#1) to link this task as a subtask in the same project.
     pub parent: Option<String>,
+    /// Optional draft flag (defaults to false for agents/CLI; only pass true when explicitly staging a draft).
+    pub draft: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -374,10 +380,12 @@ struct UpdateTaskArgs {
     escalated: Option<bool>,
     /// Canonical agent id to assign the task to; "" clears.
     assigned_to: Option<String>,
-    /// Fan-out to multiple canonical agents; existing subtasks matching an agent are not duplicated.
+    /// Assign to multiple canonical agents as independent clones sharing `clone_group`; existing clones matching an agent are not duplicated.
     assign_many: Option<Vec<String>>,
     /// Parent task key (like api#1) to attach/move as a subtask; "" detaches.
     parent: Option<String>,
+    /// Draft confirmation is restricted to the user on the web UI; passing this from MCP is rejected.
+    draft: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -635,6 +643,12 @@ impl Kanzo {
         Ok(self
             .run_for(&ext, move |ctx, store| {
                 let task = args.id.find(store)?;
+                if task.draft {
+                    return Err(store::Error::Invalid(format!(
+                        "{} is still a draft; the user has not confirmed it on the web UI yet",
+                        task.key()
+                    )));
+                }
                 task_detail(ctx, store, &task)
             })
             .await)
@@ -678,11 +692,11 @@ impl Kanzo {
                     Some(raw) if raw.trim().is_empty() => Some(None),
                     Some(raw) => Some(Some(store.find_task(raw)?.id)),
                 };
-                let (after, children, created) = if let Some(many) = args.assign_many {
+                let (after, clone_group, clones, created) = if let Some(many) = args.assign_many {
                     if args.assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
                         return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
                     }
-                    let res = store.update_task_fanout_as(
+                    let res = store.update_task_clones_as(
                         before.id,
                         TaskPatch {
                             title: args.title,
@@ -699,12 +713,13 @@ impl Kanzo {
                             created_by: None,
                             assigned_to: None,
                             parent_id,
+                            draft: args.draft,
                         },
                         &many,
                         comment,
                         Some(&author),
                     )?;
-                    (res.parent, res.children, res.created)
+                    (res.primary, res.clone_group, res.tasks, res.created)
                 } else {
                     let after = store.update_task_with_comment_as(
                         before.id,
@@ -723,11 +738,12 @@ impl Kanzo {
                             created_by: None,
                             assigned_to: args.assigned_to,
                             parent_id,
+                            draft: args.draft,
                         },
                         comment,
                         Some(&author),
                     )?;
-                    (after, Vec::new(), Vec::new())
+                    (after, None, Vec::new(), Vec::new())
                 };
                 let was = if before.project != after.project { format!("{} -> ", before.key()) } else { String::new() };
                 let moved = if before.status != after.status {
@@ -737,12 +753,20 @@ impl Kanzo {
                 };
                 let mut out =
                     format!("Updated {was}{}{moved}: {}{}", after.key(), after.title, waits_note(store, &after)?);
-                if !children.is_empty() {
-                    let list: Vec<String> = children
+                if let Some(group) = &clone_group
+                    && !clones.is_empty()
+                {
+                    let list: Vec<String> = clones
                         .iter()
                         .map(|c| format!("{} ({})", c.key(), c.assigned_to.as_deref().unwrap_or("shared")))
                         .collect();
-                    let _ = write!(out, "\nSubtasks ({}, {} new): {}", children.len(), created.len(), list.join(", "));
+                    let _ = write!(
+                        out,
+                        "\nClone group {group} ({} total, {} new): {}",
+                        clones.len(),
+                        created.len(),
+                        list.join(", ")
+                    );
                 }
                 if noted {
                     let _ = write!(out, "\nComment added as {author}.");
@@ -823,6 +847,12 @@ impl Kanzo {
         Ok(self
             .run(move |_, store| {
                 let task = args.id.find(store)?;
+                if task.draft {
+                    return Err(store::Error::Invalid(format!(
+                        "{} is still a draft; the user has not confirmed it on the web UI yet",
+                        task.key()
+                    )));
+                }
                 store.add_comment_from_agent(task.id, &author, &args.body, &[])?;
                 let after = store.get_task(task.id)?;
                 if task.status != after.status {
@@ -964,6 +994,7 @@ fn create_task(
         assigned_to,
         assign_many,
         parent,
+        draft,
     } = args;
     let project = ctx.project(store, project.as_deref())?;
     let status = status.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -985,20 +1016,29 @@ fn create_task(
             waits_on,
             created_by,
             parent_id,
+            draft,
             ..Default::default()
         };
-        let res = store.create_task_fanout(project.id, &title, patch, &many)?;
-        let t = &res.parent;
-        let mut out = format!("Created {} in {}: {}{}", t.key(), t.status, t.title, waits_note(store, t)?);
-        if !res.children.is_empty() {
+        let res = store.create_task_clones(project.id, &title, patch, &many)?;
+        if res.tasks.len() > 1 {
+            let group = res.clone_group.as_deref().unwrap_or("");
             let list: Vec<String> = res
-                .children
+                .tasks
                 .iter()
                 .map(|c| format!("{} ({})", c.key(), c.assigned_to.as_deref().unwrap_or("shared")))
                 .collect();
-            let _ = write!(out, "\nSubtasks ({}): {}", res.children.len(), list.join(", "));
+            let t = &res.primary;
+            return Ok(format!(
+                "Created {} clones in {} (group {group}): {}{}\nTasks: {}",
+                res.tasks.len(),
+                t.status,
+                t.title,
+                waits_note(store, t)?,
+                list.join(", ")
+            ));
         }
-        return Ok(out);
+        let t = &res.primary;
+        return Ok(format!("Created {} in {}: {}{}", t.key(), t.status, t.title, waits_note(store, t)?));
     }
     let patch = TaskPatch {
         description,
@@ -1010,6 +1050,7 @@ fn create_task(
         created_by,
         assigned_to,
         parent_id,
+        draft,
         ..Default::default()
     };
     let t = store.create_task_in(project.id, &title, patch)?;
@@ -1066,6 +1107,9 @@ fn task_line(out: &mut String, t: &Task, hidden: &[String], doing_ago: Option<i6
     }
     if let Some(pid) = t.parent_id {
         let _ = write!(out, " | Parent: {}#{pid}", t.project);
+    }
+    if let Some(group) = &t.clone_group {
+        let _ = write!(out, " | Group: {group}");
     }
     if t.children_total > 0 || t.missing_children > 0 {
         let _ = write!(out, " | Subtasks: {}/{} done", t.children_done, t.children_total);
@@ -1162,6 +1206,9 @@ fn task_detail(ctx: &Ctx, store: &Store, t: &Task) -> store::Result<String> {
     }
     if let Some(last) = &t.last_actor {
         let _ = write!(out, "\nLast worked by: {last}");
+    }
+    if let Some(group) = &t.clone_group {
+        let _ = write!(out, "\nClone group: {group}");
     }
     if let Some(pid) = t.parent_id
         && let Some(parent) = store.parent_link(pid)?
@@ -2507,7 +2554,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_and_cli_fanout_and_dedup() {
+    fn mcp_and_cli_clones_and_dedup() {
         block_on(async {
             let (dir, host) = {
                 let tmp = tempfile::tempdir().unwrap();
@@ -2539,7 +2586,7 @@ mod tests {
             assert!(text(&bad).contains("unknown agent"), "{bad}");
             assert!(host.store().unwrap().list_tasks(Some(p.id), None).unwrap().is_empty());
 
-            // Fan-out create returns parent and subtask keys.
+            // Clone create returns N independent tasks and shared clone_group (no parent/subtasks).
             let ok = agent
                 .send(call_message(
                     "create_task",
@@ -2556,22 +2603,20 @@ mod tests {
                 .unwrap();
             assert_ne!(ok["result"]["isError"], true, "{ok}");
             let reply = text(&ok);
-            assert!(reply.contains("api#1") && reply.contains("Subtasks (3):"), "{reply}");
-            assert!(reply.contains("api#2 (lens)") && reply.contains("api#3 (forge)") && reply.contains("api#4 (kai)"));
+            assert!(reply.contains("Created 3 clones in todo (group clone-"), "{reply}");
+            assert!(reply.contains("api#1 (lens)") && reply.contains("api#2 (forge)") && reply.contains("api#3 (kai)"));
+            assert!(!reply.contains("Subtasks"), "{reply}");
 
-            // get_task shows Subtasks on parent and Parent on child.
-            let parent_view = agent
-                .send(call_message("get_task", json!({ "id": "api#1" }), stateless(Some("khai"))))
+            // get_task shows Clone group and no Parent/Subtasks.
+            let view = agent
+                .send(call_message("get_task", json!({ "id": "api#1" }), stateless(Some("lens"))))
                 .await
                 .unwrap();
-            assert!(text(&parent_view).contains("Subtasks (0/3 done):"), "{parent_view}");
-            let child_view = agent
-                .send(call_message("get_task", json!({ "id": "api#2" }), stateless(Some("lens"))))
-                .await
-                .unwrap();
-            assert!(text(&child_view).contains("Parent: api#1"), "{child_view}");
+            let vtext = text(&view);
+            assert!(vtext.contains("Clone group: clone-"), "{vtext}");
+            assert!(!vtext.contains("Parent:") && !vtext.contains("Subtasks"), "{vtext}");
 
-            // update_task with duplicate + new agent creates only the missing one.
+            // update_task with duplicate + new agent creates only the missing clone.
             let upd = agent
                 .send(call_message(
                     "update_task",
@@ -2581,17 +2626,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_ne!(upd["result"]["isError"], true, "{upd}");
-            assert!(text(&upd).contains("Subtasks (4, 1 new):"), "{upd}");
+            assert!(text(&upd).contains("(4 total, 1 new):"), "{upd}");
 
             // CLI kanzo add --assign-many works locally.
             let cli_out = add_at(
                 host.clone(),
                 folder.path().into(),
-                parsed(json!({ "title": "CLI fanout", "project": "api", "assign_many": ["khai", "ember"] })),
+                parsed(json!({ "title": "CLI clone", "project": "api", "assign_many": ["khai", "ember"] })),
             )
             .await
             .unwrap();
-            assert!(cli_out.contains("Subtasks (2):") && cli_out.contains("khai") && cli_out.contains("ember"), "{cli_out}");
+            assert!(
+                cli_out.contains("Created 2 clones") && cli_out.contains("khai") && cli_out.contains("ember"),
+                "{cli_out}"
+            );
         });
     }
 
@@ -2662,6 +2710,87 @@ mod tests {
             let saved = store.get_task(task.id).unwrap();
             assert_eq!((saved.status.as_str(), saved.escalated), ("review", true));
             assert_eq!(store.list_comments(task.id).unwrap().last().unwrap().author, "ember");
+        });
+    }
+
+    #[test]
+    fn draft11_mcp_defaults_non_draft_and_cannot_confirm_web_draft() {
+        block_on(async {
+            let (dir, home, _) = board();
+            let store = home.store().unwrap();
+            let p = store.find_project("api").unwrap();
+            let mut agent = Agent::start(home.clone(), dir.path());
+
+            // MCP create_task defaults to draft=false and is immediately claimable.
+            let created = agent
+                .send(call_message(
+                    "create_task",
+                    json!({ "project": "api", "title": "MCP task", "assigned_to": "ember" }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(created["result"]["isError"], false, "{created}");
+            let mcp_task = store.get_task(2).unwrap();
+            assert!(!mcp_task.draft);
+            let claimed = agent
+                .send(call_message(
+                    "next_task",
+                    json!({ "project": "api", "filter": "id:2" }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert!(text(&claimed).contains("Moved to doing:"), "{claimed}");
+
+            // Web draft task is invisible and immutable to MCP agents.
+            let draft = store
+                .create_task_in(
+                    p.id,
+                    "Web draft secret",
+                    TaskPatch { created_by: Some("user".into()), draft: Some(true), ..Default::default() },
+                )
+                .unwrap();
+            let listed = agent
+                .send(call_message("list_tasks", json!({ "project": "api" }), stateless(Some("ember"))))
+                .await
+                .unwrap();
+            assert!(!text(&listed).contains("Web draft secret"), "{listed}");
+            let next_by_id = agent
+                .send(call_message(
+                    "next_task",
+                    json!({ "project": "api", "filter": format!("id:{}", draft.id) }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert!(text(&next_by_id).contains("Nothing in todo"), "{next_by_id}");
+            let got = agent
+                .send(call_message("get_task", json!({ "id": format!("api#{}", draft.id) }), stateless(Some("ember"))))
+                .await
+                .unwrap();
+            assert_eq!(got["result"]["isError"], true, "{got}");
+            assert!(text(&got).contains("draft"), "{got}");
+            let commented = agent
+                .send(call_message(
+                    "add_comment",
+                    json!({ "id": format!("api#{}", draft.id), "body": "sneak" }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(commented["result"]["isError"], true, "{commented}");
+            let confirm_attempt = agent
+                .send(call_message(
+                    "update_task",
+                    json!({ "id": format!("api#{}", draft.id), "draft": false, "assigned_to": "ember" }),
+                    stateless(Some("ember")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(confirm_attempt["result"]["isError"], true, "{confirm_attempt}");
+            assert!(text(&confirm_attempt).contains("web UI"), "{confirm_attempt}");
+            assert!(store.get_task(draft.id).unwrap().draft);
         });
     }
 }

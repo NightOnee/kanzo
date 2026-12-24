@@ -215,6 +215,36 @@ const MIGRATIONS: &[&str] = &[
          INSERT INTO events (kind, task_id, project_id, project, status_to)
          VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
      END;",
+    // Machine-readable draft flag independent of whether the board enables a `backlog` column.
+    // SQLite's `NOT NULL DEFAULT 0` eagerly backfills 0 for every existing row without firing update triggers.
+    // events_task_updated also watches draft so /api/events reflects draft confirmation.
+    "ALTER TABLE tasks ADD COLUMN draft INTEGER NOT NULL DEFAULT 0;
+     DROP TRIGGER events_task_updated;
+     CREATE TRIGGER events_task_updated AFTER UPDATE ON tasks
+     WHEN old.status IS new.status AND (old.title IS NOT new.title OR old.description IS NOT new.description
+         OR old.tags IS NOT new.tags OR old.url IS NOT new.url OR old.human IS NOT new.human
+         OR old.project_id IS NOT new.project_id OR old.priority IS NOT new.priority
+         OR old.assigned_to IS NOT new.assigned_to OR old.parent_id IS NOT new.parent_id
+         OR old.step_seq IS NOT new.step_seq OR old.step_from IS NOT new.step_from
+         OR old.draft IS NOT new.draft) BEGIN
+         INSERT INTO events (kind, task_id, project_id, project, status_to)
+         VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
+     END;",
+    // Shared clone group id linking independent tasks created together via multi-agent assignment.
+    // Existing tasks stay NULL; assign_many no longer creates synthetic parent/child tasks.
+    "ALTER TABLE tasks ADD COLUMN clone_group TEXT;
+     CREATE INDEX tasks_by_clone_group ON tasks(clone_group) WHERE clone_group IS NOT NULL;
+     DROP TRIGGER events_task_updated;
+     CREATE TRIGGER events_task_updated AFTER UPDATE ON tasks
+     WHEN old.status IS new.status AND (old.title IS NOT new.title OR old.description IS NOT new.description
+         OR old.tags IS NOT new.tags OR old.url IS NOT new.url OR old.human IS NOT new.human
+         OR old.project_id IS NOT new.project_id OR old.priority IS NOT new.priority
+         OR old.assigned_to IS NOT new.assigned_to OR old.parent_id IS NOT new.parent_id
+         OR old.step_seq IS NOT new.step_seq OR old.step_from IS NOT new.step_from
+         OR old.draft IS NOT new.draft OR old.clone_group IS NOT new.clone_group) BEGIN
+         INSERT INTO events (kind, task_id, project_id, project, status_to)
+         VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
+     END;",
 ];
 
 /// Default age after which a task in `doing` is considered stale and returned to `todo`.
@@ -350,6 +380,11 @@ pub struct Task {
     /// Consecutive agent-to-agent handoffs without human intervention; reset on human action. Left out when zero.
     #[serde(skip_serializing_if = "is_zero")]
     pub auto_hops: i64,
+    /// True while a new web task is still a draft and hidden from agents and the shared board.
+    pub draft: bool,
+    /// Shared group id linking independent clones created together via `assign_many`. Left out when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clone_group: Option<String>,
     pub status: String,
     pub position: f64,
     pub created_at: String,
@@ -364,12 +399,18 @@ fn is_zero(n: &i64) -> bool {
     *n == 0
 }
 
-/// Result of creating or updating a task with multi-agent fan-out.
+/// Result of creating or updating a task with multi-agent cloning (`assign_many`).
 #[derive(Debug, Clone, Serialize)]
-pub struct FanoutResult {
-    pub parent: Task,
+pub struct CloneResult {
+    /// Shared group id when 2+ independent clones belong together; `None` for single/shared tasks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clone_group: Option<String>,
+    /// Primary task (first clone on create, or the updated task).
+    pub primary: Task,
+    /// All independent tasks in this clone group (empty when not a clone group).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<Task>,
+    pub tasks: Vec<Task>,
+    /// Only the newly created clone tasks in this call.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<Task>,
 }
@@ -499,6 +540,8 @@ pub struct TaskPatch {
     pub assigned_to: Option<String>,
     /// Parent task id for manual linking/unlinking: `Some(Some(id))` attaches, `Some(None)` detaches.
     pub parent_id: Option<Option<i64>>,
+    /// Machine-readable draft state: `true` hides the task from agents until confirmed (`false`).
+    pub draft: Option<bool>,
 }
 
 /// The most a comment saved with a task edit (`update_task`'s `comment`) can hold: 16 KiB of
@@ -1062,7 +1105,8 @@ impl Store {
     const TASK_SELECT: &str = "SELECT t.id, p.slug, t.title, t.description, t.status, t.position,
             t.created_at, t.updated_at, (SELECT count(*) FROM comments c WHERE c.task_id = t.id), t.tags, t.human,
             t.url, t.escalated, t.priority, t.taken_by, t.created_by, t.assigned_to, t.doing_since,
-            t.parent_id, t.missing_children, t.step_seq, t.step_from, t.last_actor, t.auto_hops
+            t.parent_id, t.missing_children, t.step_seq, t.step_from, t.last_actor, t.auto_hops, t.draft,
+            t.clone_group
         FROM tasks t JOIN projects p ON p.id = t.project_id";
 
     fn task_row(r: &Row) -> rusqlite::Result<Task> {
@@ -1088,6 +1132,8 @@ impl Store {
             step_from: r.get(21)?,
             last_actor: r.get(22)?,
             auto_hops: r.get(23)?,
+            draft: r.get(24)?,
+            clone_group: r.get(25)?,
             status: r.get(4)?,
             position: r.get(5)?,
             created_at: r.get(6)?,
@@ -1187,6 +1233,8 @@ impl Store {
             None => stmt.query_map(params![project_id, status], Self::task_row)?,
         };
         let mut tasks: Vec<Task> = rows.collect::<rusqlite::Result<_>>()?;
+        // Filter drafts here (not inside list_sql) so SQLite preserves the covering-index query plans.
+        tasks.retain(|t| !t.draft);
         self.add_waiting(&mut tasks)?;
         let column = |t: &Task| self.statuses().iter().position(|s| *s == t.status).unwrap_or(usize::MAX);
         tasks.sort_by_key(column);
@@ -1227,7 +1275,7 @@ impl Store {
     pub fn escalated(&self) -> Result<Vec<(i64, String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT t.id, p.slug, t.title FROM tasks t JOIN projects p ON p.id = t.project_id
-             WHERE t.escalated ORDER BY t.id",
+             WHERE t.escalated AND t.draft = 0 ORDER BY t.id",
         )?;
         Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
@@ -1247,7 +1295,7 @@ impl Store {
         // SQLite reads a negative LIMIT as no limit.
         let limit = limit.map_or(-1, |n| n as i64);
         let sql = format!(
-            "{} WHERE 1{} ORDER BY t.status = ?1 OR t.status = 'closed', t.updated_at DESC, t.id DESC LIMIT {limit}",
+            "{} WHERE t.draft = 0{} ORDER BY t.status = ?1 OR t.status = 'closed', t.updated_at DESC, t.id DESC LIMIT {limit}",
             Self::TASK_SELECT,
             filter.sql
         );
@@ -1256,6 +1304,8 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), Self::task_row)?;
         let mut tasks: Vec<Task> = rows.collect::<rusqlite::Result<_>>()?;
+        // Filter drafts here (not inside list_sql) so SQLite preserves the covering-index query plans.
+        tasks.retain(|t| !t.draft);
         self.add_waiting(&mut tasks)?;
         Ok(tasks)
     }
@@ -1332,6 +1382,7 @@ impl Store {
         let step_from = created_by.map(normalize_actor).unwrap_or_else(|| "user".into());
         let assigned_to = patch.assigned_to.as_deref().map(clean_assigned_to).transpose()?.flatten();
         let parent_id = patch.parent_id.flatten();
+        let draft = patch.draft.unwrap_or(false);
         let id = self.write(|c| {
             if let Some(pid) = parent_id {
                 Self::check_parent(c, None, project_id, pid)?;
@@ -1345,8 +1396,8 @@ impl Store {
             c.execute(
                 &format!(
                     "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?4 = 'doing' THEN {NOW} ELSE NULL END, 1, ?13, NULL, 0)"
+                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops, draft) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?4 = 'doing' AND ?14 = 0 THEN {NOW} ELSE NULL END, 1, ?13, NULL, 0, ?14)"
                 ),
                 params![
                     project_id,
@@ -1361,7 +1412,8 @@ impl Store {
                     created_by,
                     assigned_to,
                     parent_id,
-                    step_from
+                    step_from,
+                    draft
                 ],
             )?;
             let id = c.last_insert_rowid();
@@ -1377,18 +1429,20 @@ impl Store {
         self.get_task(id)
     }
 
-    /// Create a task with optional multi-agent fan-out:
+    /// Create a task with optional multi-agent cloning (`assign_many`):
     /// - 0 agents: single shared task (`assigned_to = None`).
-    /// - 1 unique agent: single task assigned directly to that agent (no parent/child created).
-    /// - >= 2 unique agents: parent task in `todo` (`assigned_to = None`, target list noted in description)
-    ///   plus one child task per agent in the same project, all created atomically in one write transaction.
-    pub fn create_task_fanout(
+    /// - 1 unique agent: single task assigned directly to that agent (no `clone_group`).
+    /// - >= 2 unique agents: N independent tasks (`parent_id = NULL`, no synthetic parent)
+    ///   sharing one `clone_group` (`clone-<first_id>-<UTC timestamp>`), identical title/description/
+    ///   tags/priority/url/waits_on/human/draft/step metadata, and a first system comment noting
+    ///   `Clone i/N (<agent>) from <project>#<origin_id> · group <clone_group>`.
+    pub fn create_task_clones(
         &self,
         project_id: i64,
         title: &str,
         mut patch: TaskPatch,
         agents: &[String],
-    ) -> Result<FanoutResult> {
+    ) -> Result<CloneResult> {
         let cleaned = clean_assigned_list(agents)?;
         if cleaned.len() <= 1 {
             if let Some(single) = cleaned.first() {
@@ -1397,69 +1451,79 @@ impl Store {
                 patch.assigned_to = None;
             }
             let task = self.create_task_in(project_id, title, patch)?;
-            return Ok(FanoutResult { parent: task, children: Vec::new(), created: Vec::new() });
+            return Ok(CloneResult { clone_group: None, primary: task, tasks: Vec::new(), created: Vec::new() });
         }
         if patch.parent_id.flatten().is_some() {
-            return Err(Error::Invalid("cannot fan out a subtask".into()));
+            return Err(Error::Invalid("cannot clone a subtask with assign_many".into()));
         }
         let title = clean_title(title)?;
         let raw_desc = patch.description.as_deref().unwrap_or("").trim();
-        let parent_desc = with_fanout_note(raw_desc, &cleaned);
         let tags = clean_tags(patch.tags.as_deref().unwrap_or("")).join(",");
         let url = patch.url.as_deref().map(clean_url).transpose()?.unwrap_or_default();
         let priority = patch.priority.as_deref().map(clean_priority).transpose()?.flatten();
         let created_by = patch.created_by.as_deref().map(str::trim).filter(|n| !n.is_empty());
         let step_from = created_by.map(normalize_actor).unwrap_or_else(|| "user".into());
         let human = patch.human.unwrap_or(false);
-        let (parent_id, child_ids) = self.write(|c| {
-            let parent_pos = Self::end_of_column(c, STATUSES[0], 0)?;
-            c.execute(
-                "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                 created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, 1, ?11, NULL, 0)",
-                params![project_id, title, parent_desc, STATUSES[0], parent_pos, tags, url, human, priority, created_by, step_from],
-            )?;
-            let parent_id = c.last_insert_rowid();
-            let mut child_ids = Vec::with_capacity(cleaned.len());
-            for agent in &cleaned {
-                let child_pos = Self::end_of_column(c, STATUSES[0], 0)?;
-                let child_title = format!("{title} [{agent}]");
+        let draft = patch.draft.unwrap_or(false);
+        let target_status = patch.status.as_deref().unwrap_or(STATUSES[0]);
+        self.check_status(target_status)?;
+        let (group_id, task_ids) = self.write(|c| {
+            let slug: String = c.query_row("SELECT slug FROM projects WHERE id = ?1", [project_id], |r| r.get(0))?;
+            let ts: String = c.query_row("SELECT strftime('%Y%m%dT%H%M%SZ', 'now')", [], |r| r.get(0))?;
+            let total = cleaned.len();
+            let mut ids = Vec::with_capacity(total);
+            let mut group_id = String::new();
+            let mut origin_id = 0i64;
+            for (idx, agent) in cleaned.iter().enumerate() {
+                let pos = Self::end_of_column(c, target_status, 0)?;
                 c.execute(
-                    "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 1, ?13, NULL, 0)",
+                    &format!(
+                        "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
+                         created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops, draft, clone_group) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, CASE WHEN ?4 = 'doing' AND ?13 = 0 THEN {NOW} ELSE NULL END, 1, ?12, NULL, 0, ?13, ?14)"
+                    ),
                     params![
                         project_id,
-                        child_title,
+                        title,
                         raw_desc,
-                        STATUSES[0],
-                        child_pos,
+                        target_status,
+                        pos,
                         tags,
                         url,
                         human,
                         priority,
                         created_by,
                         *agent,
-                        parent_id,
-                        step_from
+                        step_from,
+                        draft,
+                        if idx == 0 { None::<&str> } else { Some(group_id.as_str()) }
                     ],
                 )?;
-                let child_id = c.last_insert_rowid();
-                if let Some(keys) = &patch.waits_on {
-                    self.set_waits(c, child_id, keys)?;
+                let tid = c.last_insert_rowid();
+                if idx == 0 {
+                    origin_id = tid;
+                    group_id = format!("clone-{origin_id}-{ts}");
+                    c.execute(
+                        "UPDATE tasks SET clone_group = ?1 WHERE id = ?2",
+                        params![group_id, tid],
+                    )?;
                 }
-                child_ids.push(child_id);
+                if let Some(keys) = &patch.waits_on {
+                    self.set_waits(c, tid, keys)?;
+                }
+                let sys = format!("Clone {}/{total} ({agent}) from {slug}#{origin_id} · group {group_id}", idx + 1);
+                Self::insert_comment(c, tid, "kanzo", &sys)?;
+                ids.push(tid);
             }
-            Self::sync_parent_status(c, parent_id)?;
-            Ok((parent_id, child_ids))
+            Ok((group_id, ids))
         })?;
-        let parent = self.get_task(parent_id)?;
-        let mut children = Vec::with_capacity(child_ids.len());
-        for cid in child_ids {
-            children.push(self.get_task(cid)?);
+        let mut tasks = Vec::with_capacity(task_ids.len());
+        for tid in task_ids {
+            tasks.push(self.get_task(tid)?);
         }
-        let created = children.clone();
-        Ok(FanoutResult { parent, children, created })
+        let primary = tasks[0].clone();
+        let created = tasks.clone();
+        Ok(CloneResult { clone_group: Some(group_id), primary, tasks, created })
     }
 
     /// Replaces what a task waits on. Part of the task's write, so a refused list changes nothing.
@@ -1538,6 +1602,24 @@ impl Store {
              FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.parent_id = ?1 ORDER BY t.id",
         )?;
         let rows = stmt.query_map([parent_id], |r| {
+            Ok(TaskLink {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                title: r.get(2)?,
+                status: r.get(3)?,
+                assigned_to: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Return all independent tasks sharing `clone_group`, ordered by id.
+    pub fn clone_links(&self, group: &str) -> Result<Vec<TaskLink>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.id, p.slug, t.title, t.status, t.assigned_to
+             FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.clone_group = ?1 ORDER BY t.id",
+        )?;
+        let rows = stmt.query_map([group], |r| {
             Ok(TaskLink {
                 id: r.get(0)?,
                 project: r.get(1)?,
@@ -1816,6 +1898,9 @@ impl Store {
         let clean_url = url.map(clean_url).transpose()?;
         let escalated_by_limit = self.write(|c| {
             let current = Self::get_task_in(c, id)?;
+            if current.draft {
+                return Err(Error::Invalid("cannot hand off a draft task; ask the user to confirm it on the web UI first".into()));
+            }
             if current.human {
                 return Err(Error::Invalid("cannot hand off a human task".into()));
             }
@@ -1842,6 +1927,9 @@ impl Store {
         let clean_url = url.map(clean_url).transpose()?;
         self.write(|c| {
             let current = Self::get_task_in(c, id)?;
+            if current.draft {
+                return Err(Error::Invalid("cannot escalate a draft task; ask the user to confirm it on the web UI first".into()));
+            }
             if current.human {
                 return Err(Error::Invalid("cannot escalate a human task".into()));
             }
@@ -1869,10 +1957,24 @@ impl Store {
         let is_parent = has_children || current.missing_children > 0;
         let is_mcp_agent = actor.is_some();
 
+        if is_mcp_agent && current.draft {
+            return Err(Error::Invalid(if patch.draft == Some(false) {
+                "only the user on the web UI can confirm a draft task".into()
+            } else {
+                "cannot modify a draft task; ask the user to confirm it on the web UI first".into()
+            }));
+        }
+        if is_mcp_agent && patch.draft.is_some() {
+            return Err(Error::Invalid(
+                "only the user on the web UI can confirm or change a task's draft state".into(),
+            ));
+        }
+
         // MCP guardrail: moving into `review` on a non-human, non-parent task.
         if let Some(raw_caller) = actor
             && patch.status.as_deref() == Some(STATUSES[2])
             && !current.human
+            && !current.draft
             && !is_parent
         {
             Self::check_doing_holder(&current, raw_caller)?;
@@ -1962,6 +2064,7 @@ impl Store {
         if let Some(raw_caller) = actor
             && patch.status.as_deref() == Some(STATUSES[0])
             && !current.human
+            && !current.draft
             && !is_parent
         {
             let caller_norm = normalize_actor(raw_caller);
@@ -2035,7 +2138,7 @@ impl Store {
             return Ok(false);
         }
         let current = Self::get_task_in(c, task_id)?;
-        if current.status != STATUSES[2] || current.human {
+        if current.status != STATUSES[2] || current.human || current.draft {
             return Ok(false);
         }
         if Self::has_children_in(c, task_id)? || current.missing_children > 0 {
@@ -2108,139 +2211,211 @@ impl Store {
         self.get_task(id)
     }
 
-    /// Update a task with multi-agent fan-out (`assign_many`).
+    /// Update a task with multi-agent cloning (`assign_many`, rule: `clone_only_missing`).
     /// - All agent names are validated before any DB write begins.
-    /// - 0 agents on a non-parent clears `assigned_to`.
-    /// - 1 unique agent on a non-parent assigns directly (no child created).
-    /// - >= 2 unique agents (or on an existing parent): keeps parent `assigned_to = NULL`, creates only
-    ///   missing child tasks matched by target agent (case-insensitive, no duplicates), and syncs parent status.
-    pub fn update_task_fanout(
+    /// - 0 agents clears `assigned_to`.
+    /// - 1 unique agent assigns directly (no clone created).
+    /// - >= 2 unique agents: assigns the task a `clone_group` (reusing its existing group if present),
+    ///   keeps existing tasks in the group untouched (if the origin task is unassigned or a draft, it
+    ///   receives the first agent in `agents`), and creates one independent clone (`parent_id = NULL`)
+    ///   for each agent in `agents` that does not already have a task in the group (case-insensitive).
+    ///   Re-applying the same list creates 0 duplicates.
+    pub fn update_task_clones(
         &self,
         id: i64,
         patch: TaskPatch,
         agents: &[String],
         comment: Option<NewComment<'_>>,
-    ) -> Result<FanoutResult> {
-        self.update_task_fanout_as(id, patch, agents, comment, None)
+    ) -> Result<CloneResult> {
+        self.update_task_clones_as(id, patch, agents, comment, None)
     }
 
-    /// Same as `update_task_fanout`, distinguishing Web (`actor = None`) from MCP (`actor = Some(caller)`).
-    pub fn update_task_fanout_as(
+    /// Same as `update_task_clones`, distinguishing Web (`actor = None`) from MCP (`actor = Some(caller)`).
+    pub fn update_task_clones_as(
         &self,
         id: i64,
         mut patch: TaskPatch,
         agents: &[String],
         comment: Option<NewComment<'_>>,
         actor: Option<&str>,
-    ) -> Result<FanoutResult> {
+    ) -> Result<CloneResult> {
         let cleaned = clean_assigned_list(agents)?;
         let comment = comment.as_ref().map(check_handoff).transpose()?;
         // Pre-validate non-assigned fields before opening write transaction.
         let _ = self.check_edit(&patch)?;
-        let created_ids = self.write(|c| {
-            let current = self.get_task(id)?;
-            let existing_children: Vec<(i64, Option<String>)> = c
-                .prepare("SELECT id, assigned_to FROM tasks WHERE parent_id = ?1 ORDER BY id")?
-                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let is_parent = !existing_children.is_empty() || current.missing_children > 0;
-            if !is_parent && cleaned.is_empty() {
+        let is_mcp_agent = actor.is_some();
+        let (group_opt, created_ids) = self.write(|c| {
+            let current = Self::get_task_in(c, id)?;
+            if is_mcp_agent && current.draft {
+                return Err(Error::Invalid(if patch.draft == Some(false) {
+                    "only the user on the web UI can confirm a draft task".into()
+                } else {
+                    "cannot modify a draft task; ask the user to confirm it on the web UI first".into()
+                }));
+            }
+            if is_mcp_agent && patch.draft.is_some() {
+                return Err(Error::Invalid(
+                    "only the user on the web UI can confirm or change a task's draft state".into(),
+                ));
+            }
+            if cleaned.is_empty() {
                 patch.assigned_to = Some(String::new());
                 let edit = self.check_edit(&patch)?;
                 self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor)?;
-                return Ok(Vec::new());
+                return Ok((Self::get_task_in(c, id)?.clone_group, Vec::new()));
             }
-            if !is_parent && cleaned.len() == 1 {
+            if cleaned.len() == 1 {
                 patch.assigned_to = Some(cleaned[0].to_string());
                 let edit = self.check_edit(&patch)?;
                 self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor)?;
-                return Ok(Vec::new());
+                return Ok((Self::get_task_in(c, id)?.clone_group, Vec::new()));
             }
-            if current.parent_id.is_some() {
-                return Err(Error::Invalid("cannot fan out a subtask".into()));
+            let has_children = Self::has_children_in(c, id)?;
+            if has_children || current.missing_children > 0 {
+                return Err(Error::Invalid(
+                    "legacy parent task cannot be cloned via assign_many; create a new task or attach subtasks with parent=".into(),
+                ));
             }
-            if patch.parent_id.flatten().is_some() {
-                return Err(Error::Invalid("cannot fan out a subtask".into()));
+            if current.parent_id.is_some() || patch.parent_id.flatten().is_some() {
+                return Err(Error::Invalid("cannot clone a subtask with assign_many".into()));
             }
-            // Converting to fan-out parent or adding missing agents to an existing parent.
-            let base_desc_for_parent = patch.description.as_deref().unwrap_or(&current.description).trim();
-            if !is_parent {
-                patch.description = Some(with_fanout_note(base_desc_for_parent, &cleaned));
+            let ts: String = c.query_row("SELECT strftime('%Y%m%dT%H%M%SZ', 'now')", [], |r| r.get(0))?;
+            let joined_group = current.clone_group.is_none();
+            let group_id = current.clone_group.clone().unwrap_or_else(|| format!("clone-{id}-{ts}"));
+            let existing_rows: Vec<(i64, Option<String>)> = if joined_group {
+                vec![(current.id, current.assigned_to.clone())]
+            } else {
+                c.prepare("SELECT id, assigned_to FROM tasks WHERE clone_group = ?1 ORDER BY id")?
+                    .query_map([&group_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut existing_agents: HashSet<String> = existing_rows
+                .iter()
+                .filter_map(|(_, a)| a.as_deref().map(|s| s.trim().to_ascii_lowercase()))
+                .collect();
+            let existing_count = existing_rows.len();
+            let assign_origin = joined_group
+                && (current.assigned_to.is_none() || current.draft)
+                && !existing_agents.contains(cleaned[0]);
+            if assign_origin {
+                patch.assigned_to = Some(cleaned[0].to_string());
+                existing_agents.insert(cleaned[0].to_string());
+            } else {
+                patch.assigned_to = None;
             }
-            patch.assigned_to = Some(String::new());
-            let child_waits = patch.waits_on.take();
+            // If confirming simultaneously with assign_many, create clones with current.draft
+            // then confirm the entire group atomically at the end of this transaction.
+            let confirm_after = current.draft && patch.draft == Some(false);
+            if confirm_after {
+                patch.draft = None;
+            }
             let edit = self.check_edit(&patch)?;
-            // Bypass single-assignee parent check inside apply_edit by clearing assigned_to (always allowed).
             self.apply_edit_in(c, id, &edit, actor)?;
+            if joined_group {
+                c.execute(
+                    &format!("UPDATE tasks SET clone_group = ?1, updated_at = {NOW} WHERE id = ?2 AND clone_group IS NULL"),
+                    params![group_id, id],
+                )?;
+            }
             if let Some(comment) = &comment {
                 Self::insert_comment(c, id, comment.author, comment.body)?;
             }
-            let updated_parent = Self::get_task_in(c, id)?;
-            let parent_proj_id: i64 =
+            let origin = Self::get_task_in(c, id)?;
+            let origin_proj_id: i64 =
                 c.query_row("SELECT project_id FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
-            let child_desc = strip_fanout_note(&updated_parent.description);
-            let tags = updated_parent.tags.join(",");
-            let step_from = updated_parent
+            let origin_waits: Vec<i64> = c
+                .prepare("SELECT waits_on_id FROM task_waits WHERE task_id = ?1 ORDER BY waits_on_id")?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let to_create: Vec<&'static str> = cleaned
+                .iter()
+                .copied()
+                .filter(|agent| existing_agents.insert((*agent).to_string()))
+                .collect();
+            let total_after = existing_count + to_create.len();
+            if joined_group {
+                let origin_who = origin.assigned_to.as_deref().unwrap_or("shared");
+                let sys = format!(
+                    "Clone 1/{total_after} ({origin_who}) from {}#{id} · group {group_id}",
+                    origin.project
+                );
+                Self::insert_comment(c, id, "kanzo", &sys)?;
+            }
+            let tags = origin.tags.join(",");
+            let step_from = origin
                 .created_by
                 .as_deref()
                 .map(normalize_actor)
                 .unwrap_or_else(|| "user".into());
-            let mut existing_agents: HashSet<String> = existing_children
-                .into_iter()
-                .filter_map(|(_, a)| a.map(|s| s.trim().to_ascii_lowercase()))
-                .collect();
-            let mut new_child_ids = Vec::new();
-            for agent in &cleaned {
-                if !existing_agents.insert((*agent).to_string()) {
-                    continue;
-                }
-                let child_pos = Self::end_of_column(c, STATUSES[0], 0)?;
-                let child_title = format!("{} [{agent}]", updated_parent.title);
+            let mut new_clone_ids = Vec::with_capacity(to_create.len());
+            for (offset, agent) in to_create.iter().enumerate() {
+                let pos = Self::end_of_column(c, &origin.status, 0)?;
                 c.execute(
-                    "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
-                     created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 1, ?13, NULL, 0)",
+                    &format!(
+                        "INSERT INTO tasks (project_id, title, description, status, position, tags, url, human, priority, \
+                         created_by, assigned_to, parent_id, doing_since, step_seq, step_from, last_actor, auto_hops, draft, clone_group) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, CASE WHEN ?4 = 'doing' AND ?13 = 0 THEN {NOW} ELSE NULL END, 1, ?12, NULL, 0, ?13, ?14)"
+                    ),
                     params![
-                        parent_proj_id,
-                        child_title,
-                        child_desc,
-                        STATUSES[0],
-                        child_pos,
+                        origin_proj_id,
+                        origin.title,
+                        origin.description,
+                        origin.status,
+                        pos,
                         tags,
-                        updated_parent.url,
-                        updated_parent.human,
-                        updated_parent.priority,
-                        updated_parent.created_by,
+                        origin.url,
+                        origin.human,
+                        origin.priority,
+                        origin.created_by,
                         *agent,
-                        id,
-                        step_from
+                        step_from,
+                        origin.draft,
+                        group_id
                     ],
                 )?;
                 let cid = c.last_insert_rowid();
-                if let Some(keys) = &child_waits {
-                    self.set_waits(c, cid, keys)?;
+                for wid in &origin_waits {
+                    c.execute("INSERT INTO task_waits (task_id, waits_on_id) VALUES (?1, ?2)", [cid, *wid])?;
                 }
-                new_child_ids.push(cid);
+                let idx = existing_count + offset + 1;
+                let sys = format!(
+                    "Clone {idx}/{total_after} ({agent}) from {}#{id} · group {group_id}",
+                    origin.project
+                );
+                Self::insert_comment(c, cid, "kanzo", &sys)?;
+                new_clone_ids.push(cid);
             }
-            Self::sync_parent_status(c, id)?;
-            Ok(new_child_ids)
+            if confirm_after {
+                c.execute(
+                    &format!(
+                        "UPDATE tasks SET draft = 0, \
+                         doing_since = CASE WHEN status = 'doing' AND doing_since IS NULL THEN {NOW} ELSE doing_since END, \
+                         updated_at = {NOW} WHERE clone_group = ?1 AND draft = 1"
+                    ),
+                    [&group_id],
+                )?;
+            }
+            Ok((Some(group_id), new_clone_ids))
         })?;
-        let parent = self.get_task(id)?;
-        let child_ids: Vec<i64> = self
+        let primary = self.get_task(id)?;
+        let Some(group_id) = group_opt else {
+            return Ok(CloneResult { clone_group: None, primary, tasks: Vec::new(), created: Vec::new() });
+        };
+        let group_ids: Vec<i64> = self
             .conn
-            .prepare("SELECT id FROM tasks WHERE parent_id = ?1 ORDER BY id")?
-            .query_map([id], |r| r.get(0))?
+            .prepare("SELECT id FROM tasks WHERE clone_group = ?1 ORDER BY id")?
+            .query_map([&group_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut children = Vec::with_capacity(child_ids.len());
+        let mut tasks = Vec::with_capacity(group_ids.len());
         let mut created = Vec::with_capacity(created_ids.len());
-        for cid in child_ids {
-            let t = self.get_task(cid)?;
-            if created_ids.contains(&cid) {
+        for tid in group_ids {
+            let t = self.get_task(tid)?;
+            if created_ids.contains(&tid) {
                 created.push(t.clone());
             }
-            children.push(t);
+            tasks.push(t);
         }
-        Ok(FanoutResult { parent, children, created })
+        Ok(CloneResult { clone_group: Some(group_id), primary, tasks, created })
     }
 
     fn get_task_in(c: &Connection, id: i64) -> Result<Task> {
@@ -2315,6 +2490,28 @@ impl Store {
             && matches!(edit.assigned_to, Some(Some(new_a)) if current.assigned_to.as_deref() != Some(new_a));
         let new_step_from: Option<&str> = if set_user_step_from { Some("user") } else { None };
         let reset_auto_hops = is_human;
+        let confirming_draft = current.draft && patch.draft == Some(false);
+        if patch.draft == Some(true) && !current.draft {
+            return Err(Error::Invalid("cannot convert a confirmed task back into a draft".into()));
+        }
+        if confirming_draft {
+            let effective_assigned = match edit.assigned_to {
+                Some(Some(a)) => Some(a),
+                Some(None) => None,
+                None => current.assigned_to.as_deref(),
+            };
+            let explicit_shared = patch.assigned_to.is_some();
+            let has_clone_group = current.clone_group.is_some();
+            if !(has_children || current.missing_children > 0 || has_clone_group)
+                && effective_assigned.is_none()
+                && !explicit_shared
+            {
+                return Err(Error::Invalid(
+                    "choose an agent or explicitly confirm shared work before confirming this draft".into(),
+                ));
+            }
+        }
+        let next_draft = patch.draft.filter(|d| *d != current.draft);
         // One statement, so one edit is one event: task.moved when the status changes too.
         c.execute(
             &format!(
@@ -2328,9 +2525,11 @@ impl Store {
                    missing_children = CASE WHEN ?19 THEN 0 ELSE missing_children END,
                    step_from = coalesce(?20, step_from),
                    auto_hops = CASE WHEN ?21 THEN 0 ELSE auto_hops END,
+                   draft = coalesce(?22, draft),
                    doing_since = CASE
                        WHEN ?8 = 'doing' THEN {NOW}
                        WHEN ?8 IS NOT NULL THEN NULL
+                       WHEN ?22 = 0 AND status = 'doing' AND doing_since IS NULL THEN {NOW}
                        WHEN ?16 THEN coalesce(doing_since, {NOW})
                        ELSE doing_since
                    END,
@@ -2338,9 +2537,9 @@ impl Store {
                  WHERE id = ?6 AND ((coalesce(?1, title), coalesce(?2, project_id), coalesce(?3, human),
                    coalesce(?4, tags), coalesce(?5, description), coalesce(?7, url), coalesce(?8, status),
                    coalesce(?10, escalated), iif(?11, ?12, priority), coalesce(?13, taken_by),
-                   iif(?14, ?15, assigned_to), iif(?17, ?18, parent_id))
+                   iif(?14, ?15, assigned_to), iif(?17, ?18, parent_id), coalesce(?22, draft))
                    -- IS NOT, as a priority, taken_by, assigned_to or parent_id can be NULL, which <> can't tell apart.
-                   IS NOT (title, project_id, human, tags, description, url, status, escalated, priority, taken_by, assigned_to, parent_id)
+                   IS NOT (title, project_id, human, tags, description, url, status, escalated, priority, taken_by, assigned_to, parent_id, draft)
                    OR (?16 AND doing_since IS NULL)
                    OR (?19 AND missing_children <> 0)
                    OR (?20 IS NOT NULL AND step_from IS NOT ?20)
@@ -2367,7 +2566,8 @@ impl Store {
                 patch.parent_id.flatten(),
                 clear_missing,
                 new_step_from,
-                reset_auto_hops
+                reset_auto_hops,
+                next_draft
             ],
         )?;
         // The events trigger doesn't watch escalated: one that changes in place is written here.
@@ -2376,6 +2576,55 @@ impl Store {
             Some(keys) => self.set_waits(c, id, keys)?,
             None => false,
         };
+        // Confirming a draft fan-out parent opens legacy parent and children atomically.
+        if confirming_draft && has_children {
+            c.execute(
+                &format!("UPDATE tasks SET draft = 0, updated_at = {NOW} WHERE parent_id = ?1 AND draft = 1"),
+                [id],
+            )?;
+        }
+        // Confirming a draft clone group opens and syncs shared metadata across all draft siblings atomically.
+        if confirming_draft && let Some(ref group) = current.clone_group {
+            let after = Self::get_task_in(c, id)?;
+            let sibling_ids: Vec<i64> = c
+                .prepare("SELECT id FROM tasks WHERE clone_group = ?1 AND draft = 1 AND id <> ?2 ORDER BY id")?
+                .query_map(params![group, id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !sibling_ids.is_empty() {
+                let after_tags = after.tags.join(",");
+                let waits_ids: Vec<i64> = c
+                    .prepare("SELECT waits_on_id FROM task_waits WHERE task_id = ?1 ORDER BY waits_on_id")?
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for sid in sibling_ids {
+                    c.execute(
+                        &format!(
+                            "UPDATE tasks SET title = ?1, description = ?2, tags = ?3, url = ?4, \
+                             human = ?5, priority = ?6, status = ?7, draft = 0, \
+                             doing_since = CASE WHEN ?7 = 'doing' THEN {NOW} ELSE NULL END, \
+                             updated_at = {NOW} WHERE id = ?8 AND draft = 1"
+                        ),
+                        params![
+                            after.title,
+                            after.description,
+                            after_tags,
+                            after.url,
+                            after.human,
+                            after.priority,
+                            after.status,
+                            sid
+                        ],
+                    )?;
+                    c.execute("DELETE FROM task_waits WHERE task_id = ?1", [sid])?;
+                    for wid in &waits_ids {
+                        c.execute(
+                            "INSERT INTO task_waits (task_id, waits_on_id) VALUES (?1, ?2)",
+                            [sid, *wid],
+                        )?;
+                    }
+                }
+            }
+        }
         if escalation || waits {
             // One event per edit: only when the rest of the patch wrote none.
             c.execute(
@@ -2554,7 +2803,7 @@ impl Store {
         };
         let sql = format!(
             "FROM tasks t JOIN projects p ON p.id = t.project_id
-             WHERE t.status = ?1 AND t.human = 0 AND NOT {HAS_CHILDREN} AND (?2 IS NULL OR t.project_id = ?2){}",
+             WHERE t.status = ?1 AND t.human = 0 AND t.draft = 0 AND NOT {HAS_CHILDREN} AND (?2 IS NULL OR t.project_id = ?2){}",
             filter.sql
         );
         let mut values: Vec<Value> = vec![STATUSES[0].to_string().into(), project_id.into()];
@@ -2612,6 +2861,7 @@ impl Store {
                  FROM tasks t
                  JOIN projects p ON p.id = t.project_id
                  WHERE t.status = 'doing'
+                   AND t.draft = 0
                    AND t.doing_since IS NOT NULL
                    AND NOT {HAS_CHILDREN}
                    AND unixepoch('now') - unixepoch(t.doing_since) >= ?1
@@ -2665,7 +2915,7 @@ impl Store {
         let (sql, values) = if agent.is_empty() {
             (
                 format!(
-                    "{} WHERE t.status = ?1 AND t.human = 0 AND NOT {HAS_CHILDREN} AND (?2 IS NULL OR t.project_id = ?2) \
+                    "{} WHERE t.status = ?1 AND t.human = 0 AND t.draft = 0 AND NOT {HAS_CHILDREN} AND (?2 IS NULL OR t.project_id = ?2) \
                      AND NOT {WAITING} AND t.assigned_to IS NULL ORDER BY {BY_PRIORITY}t.position",
                     Self::TASK_SELECT
                 ),
@@ -2674,7 +2924,7 @@ impl Store {
         } else {
             (
                 format!(
-                    "{} WHERE t.status = ?1 AND t.human = 0 AND NOT {HAS_CHILDREN} AND (?2 IS NULL OR t.project_id = ?2) \
+                    "{} WHERE t.status = ?1 AND t.human = 0 AND t.draft = 0 AND NOT {HAS_CHILDREN} AND (?2 IS NULL OR t.project_id = ?2) \
                      AND NOT {WAITING} AND (t.assigned_to IS NULL OR same_name(t.assigned_to, ?3)) \
                      ORDER BY {BY_PRIORITY}t.position",
                     Self::TASK_SELECT
@@ -2731,7 +2981,7 @@ impl Store {
                     &format!(
                         "UPDATE tasks SET status = ?1, position = ?2, escalated = 0, taken_by = ?4, \
                          last_actor = coalesce(?5, last_actor), doing_since = {NOW}, updated_at = {NOW} \
-                         WHERE id = ?3 AND status = 'todo' AND NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id = tasks.id) AND missing_children = 0"
+                         WHERE id = ?3 AND status = 'todo' AND draft = 0 AND NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id = tasks.id) AND missing_children = 0"
                     ),
                     params![to, position, id, taken_by, last_actor],
                 )?;
@@ -3334,23 +3584,6 @@ pub fn clean_assigned_list(inputs: &[String]) -> Result<Vec<&'static str>> {
         }
     }
     Ok(out)
-}
-
-const FANOUT_NOTE_PREFIX: &str = "Assigned agents (fan-out): ";
-
-fn with_fanout_note(desc: &str, agents: &[&str]) -> String {
-    let base = strip_fanout_note(desc);
-    let note = format!("{FANOUT_NOTE_PREFIX}{}", agents.join(", "));
-    if base.is_empty() { note } else { format!("{base}\n\n{note}") }
-}
-
-fn strip_fanout_note(desc: &str) -> String {
-    desc.lines()
-        .filter(|line| !line.trim_start().starts_with(FANOUT_NOTE_PREFIX))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
 }
 
 fn parse_task_key(key: &str) -> Result<(Option<String>, i64)> {
@@ -5608,28 +5841,31 @@ mod tests {
     }
 
     #[test]
-    fn fanout_create_sync_delete_and_dedup() {
+    fn clones_create_independent_dedup_and_delete() {
         let (_dir, s) = store();
         let p = s.create_project("api", "", None).unwrap();
         let other = s.create_project("web", "", None).unwrap();
 
-        // 0 agents -> shared single task, no children.
-        let r0 = s.create_task_fanout(p.id, "Shared", TaskPatch::default(), &[]).unwrap();
-        assert!(r0.children.is_empty());
-        assert_eq!(r0.parent.assigned_to, None);
-        assert_eq!(r0.parent.children_total, 0);
+        // 0 agents -> shared single task, no clone_group.
+        let r0 = s.create_task_clones(p.id, "Shared", TaskPatch::default(), &[]).unwrap();
+        assert!(r0.clone_group.is_none());
+        assert!(r0.tasks.is_empty());
+        assert_eq!(r0.primary.assigned_to, None);
+        assert_eq!(r0.primary.parent_id, None);
 
-        // 1 unique agent (even duplicated with different case) -> single assigned task, no children.
+        // 1 unique agent (even duplicated with different case) -> single assigned task, no clone_group.
         let r1 = s
-            .create_task_fanout(p.id, "Solo", TaskPatch::default(), &["lens".into(), "  LENS ".into()])
+            .create_task_clones(p.id, "Solo", TaskPatch::default(), &["lens".into(), "  LENS ".into()])
             .unwrap();
-        assert!(r1.children.is_empty());
-        assert_eq!(r1.parent.assigned_to.as_deref(), Some("lens"));
+        assert!(r1.clone_group.is_none());
+        assert!(r1.tasks.is_empty());
+        assert_eq!(r1.primary.assigned_to.as_deref(), Some("lens"));
+        assert_eq!(r1.primary.parent_id, None);
 
-        // Unknown agent anywhere in the list rejects the entire create.
+        // Unknown agent anywhere in the list rejects the entire create atomically.
         let before = s.list_tasks(Some(p.id), None).unwrap().len();
         let err = s
-            .create_task_fanout(
+            .create_task_clones(
                 p.id,
                 "Bad list",
                 TaskPatch::default(),
@@ -5639,9 +5875,12 @@ mod tests {
         assert!(err.to_string().contains("unknown agent"), "{err}");
         assert_eq!(s.list_tasks(Some(p.id), None).unwrap().len(), before);
 
-        // 3 agents -> 1 parent (todo, unassigned, target list in description) + 3 children.
+        // Create a blocker task for waits_on propagation check.
+        let blocker = s.create_task_in(p.id, "Blocker", TaskPatch::default()).unwrap();
+
+        // 3 unique agents -> exactly 3 independent tasks, NO parent task, shared clone_group.
         let r3 = s
-            .create_task_fanout(
+            .create_task_clones(
                 p.id,
                 "Audit",
                 TaskPatch {
@@ -5649,152 +5888,116 @@ mod tests {
                     priority: Some("P1".into()),
                     tags: Some("sec,urgent".into()),
                     url: Some("https://example.com/pr/1".into()),
+                    waits_on: Some(format!("api#{}", blocker.id)),
                     created_by: Some("user".into()),
-                    status: Some("doing".into()),
                     ..Default::default()
                 },
                 &["lens".into(), "FORGE".into(), "kai".into(), "lens".into()],
             )
             .unwrap();
-        let parent_id = r3.parent.id;
-        assert_eq!(r3.parent.status, "todo");
-        assert_eq!(r3.parent.assigned_to, None);
-        assert_eq!(r3.parent.children_total, 3);
-        assert_eq!(r3.parent.children_done, 0);
-        assert!(r3.parent.description.contains("Check security"), "{}", r3.parent.description);
-        assert!(r3.parent.description.contains("lens, forge, kai"), "{}", r3.parent.description);
-        assert_eq!(r3.children.len(), 3);
-        let agents: Vec<&str> = r3.children.iter().map(|c| c.assigned_to.as_deref().unwrap()).collect();
+        let group_id = r3.clone_group.clone().expect("clone_group should be set");
+        assert!(group_id.starts_with(&format!("clone-{}-", r3.primary.id)), "{group_id}");
+        assert_eq!(r3.tasks.len(), 3);
+        assert_eq!(r3.created.len(), 3);
+        let agents: Vec<&str> = r3.tasks.iter().map(|t| t.assigned_to.as_deref().unwrap()).collect();
         assert_eq!(agents, vec!["lens", "forge", "kai"]);
-        for c in &r3.children {
-            assert_eq!(c.parent_id, Some(parent_id));
-            assert_eq!(c.description, "Check security");
-            assert_eq!(c.priority, Some(1));
-            assert_eq!(c.tags, vec!["sec", "urgent"]);
-            assert_eq!(c.url, "https://example.com/pr/1");
-            assert_eq!(c.created_by.as_deref(), Some("user"));
-            assert_eq!(c.status, "todo");
-            assert!(c.waiting_on.is_empty());
+        for (idx, t) in r3.tasks.iter().enumerate() {
+            assert_eq!(t.parent_id, None, "clones must not have parent_id");
+            assert_eq!(t.children_total, 0);
+            assert_eq!(t.clone_group.as_deref(), Some(group_id.as_str()));
+            assert_eq!(t.title, "Audit", "clone title must stay exact without agent suffix");
+            assert_eq!(t.description, "Check security", "clone description must stay identical");
+            assert_eq!(t.priority, Some(1));
+            assert_eq!(t.tags, vec!["sec", "urgent"]);
+            assert_eq!(t.url, "https://example.com/pr/1");
+            assert_eq!(t.created_by.as_deref(), Some("user"));
+            assert_eq!(t.step_seq, 1);
+            assert_eq!(t.step_from.as_deref(), Some("user"));
+            assert_eq!(t.last_actor, None);
+            assert_eq!(t.status, "todo");
+            assert_eq!(t.waiting_on, vec![blocker.id]);
+            let comments = s.list_comments(t.id).unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].author, "kanzo");
+            assert!(
+                comments[0].body.contains(&format!("Clone {}/3 ({}) from api#{}", idx + 1, agents[idx], r3.primary.id))
+                    && comments[0].body.contains(&group_id),
+                "{:?}",
+                comments[0].body
+            );
         }
 
-        // Parent never wakes any agent and cannot be claimed via next_task.
+        // Complete blocker so agents can see and claim their own clones.
+        s.move_task(blocker.id, "done", None).unwrap();
+        let lens_todo: Vec<i64> = s.available_todo_for(Some(p.id), "lens").unwrap().into_iter().map(|t| t.id).collect();
+        let forge_todo: Vec<i64> = s.available_todo_for(Some(p.id), "forge").unwrap().into_iter().map(|t| t.id).collect();
         let nexus_todo: Vec<i64> = s.available_todo_for(Some(p.id), "nexus").unwrap().into_iter().map(|t| t.id).collect();
-        assert!(!nexus_todo.contains(&parent_id), "parent leaked to nexus: {nexus_todo:?}");
-        let lens_todo: Vec<i64> =
-            s.available_todo_for(Some(p.id), "lens").unwrap().into_iter().map(|t| t.id).collect();
-        assert!(lens_todo.contains(&r3.children[0].id));
-        assert!(!lens_todo.contains(&parent_id));
+        assert!(lens_todo.contains(&r3.tasks[0].id));
+        assert!(!lens_todo.contains(&r3.tasks[1].id));
+        assert!(forge_todo.contains(&r3.tasks[1].id));
+        assert!(!nexus_todo.contains(&r3.tasks[0].id));
+        assert!(!nexus_todo.contains(&r3.tasks[1].id));
 
-        // Cannot assign a single agent directly onto a parent task.
-        let err = s
-            .update_task(parent_id, TaskPatch { assigned_to: Some("lens".into()), ..Default::default() })
-            .unwrap_err();
-        assert!(err.to_string().contains("parent task"), "{err}");
+        // Clones are completely independent: changing/deleting one does NOT affect siblings.
+        s.move_task(r3.tasks[0].id, "done", None).unwrap();
+        assert_eq!(s.get_task(r3.tasks[1].id).unwrap().status, "todo");
+        assert_eq!(s.get_task(r3.tasks[2].id).unwrap().status, "todo");
+        s.delete_task(r3.tasks[2].id).unwrap();
+        assert_eq!(s.get_task(r3.tasks[0].id).unwrap().status, "done");
+        assert_eq!(s.get_task(r3.tasks[1].id).unwrap().status, "todo");
+        assert_eq!(s.clone_links(&group_id).unwrap().len(), 2);
 
-        // Claim first child (lens) into doing -> parent automatically moves to doing.
-        let claimed = s
-            .next_task_matching(Some(p.id), "tag:sec", Some("lens"))
-            .unwrap()
-            .expect("lens child should be claimable");
-        assert_eq!(claimed.id, r3.children[0].id);
-        assert_eq!(s.get_task(parent_id).unwrap().status, "doing");
-
-        // Move lens back to todo via stale release -> parent returns to todo.
-        s.conn
-            .execute(
-                "UPDATE tasks SET doing_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-60 minutes') WHERE id = ?1",
-                [r3.children[0].id],
-            )
-            .unwrap();
-        let released = s.release_stale().unwrap();
-        assert_eq!(released.len(), 1);
-        assert_eq!(s.get_task(parent_id).unwrap().status, "todo");
-
-        // Move lens -> doing, then lens -> done, forge -> closed, kai -> review => parent NOT done.
-        s.set_column(CLOSED, true).unwrap();
-        let s = Store::open(&_dir.path().join("kanzo.db"), None).unwrap();
-        s.move_task(r3.children[0].id, "doing", None).unwrap();
-        assert_eq!(s.get_task(parent_id).unwrap().status, "doing");
-        s.move_task(r3.children[0].id, "done", None).unwrap();
-        s.move_task(r3.children[1].id, "closed", None).unwrap();
-        s.move_task(r3.children[2].id, "review", None).unwrap();
-        let mid = s.get_task(parent_id).unwrap();
-        assert_eq!(mid.status, "doing");
-        assert_eq!(mid.children_done, 2);
-        assert_eq!(mid.children_total, 3);
-
-        // Last child -> done => parent automatically becomes done.
-        s.move_task(r3.children[2].id, "done", None).unwrap();
-        let done_parent = s.get_task(parent_id).unwrap();
-        assert_eq!(done_parent.status, "done");
-        assert_eq!(done_parent.children_done, 3);
-
-        // Re-assigning the same agents does NOT create duplicates.
+        // Re-assigning existing agents adds 0 duplicates (clone_only_missing).
         let dedup = s
-            .update_task_fanout(
-                parent_id,
+            .update_task_clones(
+                r3.tasks[0].id,
                 TaskPatch::default(),
-                &["LENS".into(), "forge".into(), "kai".into()],
+                &["LENS".into(), "forge".into()],
                 None,
             )
             .unwrap();
         assert!(dedup.created.is_empty());
-        assert_eq!(dedup.children.len(), 3);
+        assert_eq!(dedup.tasks.len(), 2);
 
-        // Adding a new agent (nexus) adds only nexus and reopens parent to doing.
+        // Adding a new agent (nexus) creates only 1 new clone in the same group (inheriting waits_on).
+        s.move_task(blocker.id, "todo", None).unwrap();
         let added = s
-            .update_task_fanout(parent_id, TaskPatch::default(), &["lens".into(), "nexus".into()], None)
+            .update_task_clones(
+                r3.tasks[1].id,
+                TaskPatch::default(),
+                &["lens".into(), "nexus".into()],
+                None,
+            )
             .unwrap();
         assert_eq!(added.created.len(), 1);
         assert_eq!(added.created[0].assigned_to.as_deref(), Some("nexus"));
-        assert_eq!(added.children.len(), 4);
-        assert_eq!(s.get_task(parent_id).unwrap().status, "doing");
+        assert_eq!(added.created[0].parent_id, None);
+        assert_eq!(added.created[0].clone_group.as_deref(), Some(group_id.as_str()));
+        assert_eq!(added.created[0].waiting_on, vec![blocker.id]);
 
-        // Cross-project parent_id is rejected.
+        // Legacy manual parent= subtask behavior stays compatible, and rejects cross-project & assign_many.
+        let legacy_parent = s.create_task_in(p.id, "Legacy parent", TaskPatch::default()).unwrap();
         let cross = s
             .create_task_in(
                 other.id,
                 "Cross child",
-                TaskPatch { parent_id: Some(Some(parent_id)), ..Default::default() },
+                TaskPatch { parent_id: Some(Some(legacy_parent.id)), ..Default::default() },
             )
             .unwrap_err();
         assert!(cross.to_string().contains("same project"), "{cross}");
-
-        // Deleting a child while parent is open marks missing_children, adds a system comment,
-        // keeps remaining children running, and blocks auto-done.
-        let nexus_child_id = added.created[0].id;
-        s.delete_task(nexus_child_id).unwrap();
-        let after_del = s.get_task(parent_id).unwrap();
-        assert_eq!(after_del.missing_children, 1);
-        assert_eq!(after_del.children_total, 3);
-        assert_eq!(after_del.children_done, 3);
-        assert_eq!(after_del.status, "doing", "must not auto-complete when a child was deleted");
-        let comments = s.list_comments(parent_id).unwrap();
-        assert!(
-            comments.iter().any(|c| c.author == "kanzo" && c.body.contains("nexus") && c.body.contains("deleted")),
-            "{comments:?}"
-        );
-
-        // Even with 0 remaining children after deleting them all, parent is excluded from watch/next_task.
-        let p2 = s
-            .create_task_fanout(p.id, "All deleted", TaskPatch::default(), &["khai".into(), "ember".into()])
+        let child = s
+            .create_task_in(
+                p.id,
+                "Manual child",
+                TaskPatch { assigned_to: Some("ember".into()), parent_id: Some(Some(legacy_parent.id)), ..Default::default() },
+            )
             .unwrap();
-        s.delete_task(p2.children[0].id).unwrap();
-        s.delete_task(p2.children[1].id).unwrap();
-        let p2_after = s.get_task(p2.parent.id).unwrap();
-        assert_eq!(p2_after.missing_children, 2);
-        assert_ne!(p2_after.status, "done");
-        let ember_todo: Vec<i64> =
-            s.available_todo_for(Some(p.id), "ember").unwrap().into_iter().map(|t| t.id).collect();
-        assert!(!ember_todo.contains(&p2.parent.id));
-
-        // Deleting a parent task leaves surviving children intact with parent_id = None.
-        let p3 = s
-            .create_task_fanout(p.id, "Parent gone", TaskPatch::default(), &["khai".into(), "nexus".into()])
-            .unwrap();
-        s.delete_task(p3.parent.id).unwrap();
-        assert_eq!(s.get_task(p3.children[0].id).unwrap().parent_id, None);
-        assert_eq!(s.get_task(p3.children[1].id).unwrap().parent_id, None);
+        assert!(s.update_task_clones(legacy_parent.id, TaskPatch::default(), &["lens".into(), "kai".into()], None).is_err());
+        assert!(s.update_task_clones(child.id, TaskPatch::default(), &["lens".into(), "kai".into()], None).is_err());
+        s.delete_task(child.id).unwrap();
+        let lp_after = s.get_task(legacy_parent.id).unwrap();
+        assert_eq!(lp_after.missing_children, 1);
+        assert_ne!(lp_after.status, "done");
     }
 
     #[test]
@@ -6017,12 +6220,26 @@ mod tests {
     fn step10d_fanout_escalate_stale_and_attach_clears_parent_assigned() {
         let (_dir, mut s) = store();
         let p = s.create_project("fan", "", None).unwrap();
-        let f = s
-            .create_task_fanout(p.id, "Parallel job", TaskPatch::default(), &["lens".into(), "ember".into()])
-            .unwrap();
-        let pid = f.parent.id;
-        let lens_child = f.children[0].id;
-        // Handoff/escalate directly on parent is rejected.
+        // Legacy manual parent-child compatibility (assign_many now creates independent clones).
+        let parent_seed = s.create_task_in(p.id, "Parallel job", TaskPatch::default()).unwrap();
+        let pid = parent_seed.id;
+        let lens_child = s
+            .create_task_in(
+                p.id,
+                "Lens subtask",
+                TaskPatch { assigned_to: Some("lens".into()), parent_id: Some(Some(pid)), ..Default::default() },
+            )
+            .unwrap()
+            .id;
+        let _ember_child = s
+            .create_task_in(
+                p.id,
+                "Ember subtask",
+                TaskPatch { assigned_to: Some("ember".into()), parent_id: Some(Some(pid)), ..Default::default() },
+            )
+            .unwrap()
+            .id;
+        // Handoff/escalate directly on legacy parent is rejected.
         assert!(s.handoff_task(pid, "lens", "ember", "nope", None).is_err());
         assert!(s.escalate_task(pid, "lens", "nope", None).is_err());
 
@@ -6098,8 +6315,8 @@ mod tests {
         let db_path = dir.path().join("board.db");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
-        // Run migrations 0..LATEST-1 (schema v20, before flat step columns).
-        for (i, sql) in MIGRATIONS[..LATEST_SCHEMA_VERSION - 1].iter().enumerate() {
+        // Run migrations 0..20 (schema v20, before flat step columns).
+        for (i, sql) in MIGRATIONS[..20].iter().enumerate() {
             conn.execute_batch(sql).unwrap();
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -6173,5 +6390,204 @@ mod tests {
         assert_eq!(reassigned.step_from.as_deref(), Some("user"));
         assert_eq!(reassigned.last_actor.as_deref(), Some("lens"));
         assert_eq!(reassigned.auto_hops, 0);
+    }
+
+    #[test]
+    fn draft11_dashboard44_invisible_until_confirm_and_requires_explicit_assignee() {
+        let (_dir, s) = store();
+        assert!(!s.statuses().iter().any(|st| st == BACKLOG));
+        let p = s.create_project("dashboard", "", None).unwrap();
+
+        // Simulate dashboard#44: web creates a draft on a board without backlog.
+        let d = s
+            .create_task_in(
+                p.id,
+                "New task",
+                TaskPatch {
+                    status: Some("todo".into()),
+                    created_by: Some("user".into()),
+                    draft: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(d.draft);
+        assert_eq!(d.status, "todo");
+        assert!(d.assigned_to.is_none());
+
+        // Type title, description, and send comment during draft -> still draft and invisible.
+        let d = s
+            .update_task(
+                d.id,
+                TaskPatch { title: Some("Drafting".into()), description: Some("Half typed".into()), ..Default::default() },
+            )
+            .unwrap();
+        assert!(d.draft);
+        s.add_comment_by_human(d.id, "Internal note", &[]).unwrap();
+        assert!(s.get_task(d.id).unwrap().draft);
+
+        for agent in AGENTS {
+            assert!(s.available_todo_for(Some(p.id), agent.id).unwrap().is_empty(), "agent={} saw draft", agent.id);
+            assert_eq!(s.waiting_in_todo(Some(p.id), "", Some(agent.id)).unwrap(), 0);
+            assert!(s.next_task_matching(Some(p.id), "", Some(agent.id)).unwrap().is_none());
+            assert!(s.next_task_matching(Some(p.id), &format!("id:{}", d.id), Some(agent.id)).unwrap().is_none());
+        }
+        assert!(s.list_tasks(Some(p.id), None).unwrap().is_empty());
+        assert!(s.search("Drafting", None).unwrap().is_empty());
+        assert!(s.search_for_agent("Drafting").unwrap().is_empty());
+
+        // MCP cannot confirm, edit, hand off, or escalate a draft.
+        assert!(
+            s.update_task_with_comment_as(d.id, TaskPatch { draft: Some(false), ..Default::default() }, None, Some("ember"))
+                .is_err()
+        );
+        assert!(
+            s.update_task_with_comment_as(d.id, TaskPatch { title: Some("Hijack".into()), ..Default::default() }, None, Some("ember"))
+                .is_err()
+        );
+        assert!(s.handoff_task(d.id, "ember", "lens", "nope", None).is_err());
+        assert!(s.escalate_task(d.id, "ember", "nope", None).is_err());
+
+        // Confirm without explicit assignee/shared must be refused.
+        assert!(s.update_task(d.id, TaskPatch { draft: Some(false), ..Default::default() }).is_err());
+        assert!(s.get_task(d.id).unwrap().draft);
+
+        // Explicit shared confirm opens the task for all 6 agents.
+        let confirmed = s
+            .update_task(d.id, TaskPatch { draft: Some(false), assigned_to: Some(String::new()), ..Default::default() })
+            .unwrap();
+        assert!(!confirmed.draft);
+        assert!(confirmed.assigned_to.is_none());
+        assert_eq!(s.list_tasks(Some(p.id), None).unwrap().len(), 1);
+        for agent in AGENTS {
+            assert!(s.available_todo_for(Some(p.id), agent.id).unwrap().iter().any(|t| t.id == d.id));
+        }
+
+        // Confirmed task cannot be reverted to draft.
+        assert!(s.update_task(d.id, TaskPatch { draft: Some(true), ..Default::default() }).is_err());
+
+        // Specific agent confirm exposes task only to that agent.
+        let d2 = s
+            .create_task_in(
+                p.id,
+                "Targeted draft",
+                TaskPatch { created_by: Some("user".into()), draft: Some(true), ..Default::default() },
+            )
+            .unwrap();
+        let c2 = s
+            .update_task(d2.id, TaskPatch { draft: Some(false), assigned_to: Some("ember".into()), ..Default::default() })
+            .unwrap();
+        assert!(!c2.draft);
+        assert!(s.available_todo_for(Some(p.id), "ember").unwrap().iter().any(|t| t.id == d2.id));
+        assert!(!s.available_todo_for(Some(p.id), "forge").unwrap().iter().any(|t| t.id == d2.id));
+    }
+
+    #[test]
+    fn draft11b_clone_draft_invisible_until_group_confirm() {
+        let (_dir, s) = store();
+        let p = s.create_project("dashboard", "", None).unwrap();
+        let blocker = s.create_task_in(p.id, "Gate", TaskPatch::default()).unwrap();
+        let d = s
+            .create_task_in(
+                p.id,
+                "Clone draft",
+                TaskPatch { created_by: Some("user".into()), draft: Some(true), ..Default::default() },
+            )
+            .unwrap();
+        let res = s
+            .update_task_clones_as(
+                d.id,
+                TaskPatch { description: Some("Initial".into()), ..Default::default() },
+                &["ember".into(), "lens".into()],
+                None,
+                None,
+            )
+            .unwrap();
+        let group_id = res.clone_group.expect("clone_group should be assigned");
+        assert_eq!(res.tasks.len(), 2);
+        assert!(res.tasks.iter().all(|t| t.draft && t.parent_id.is_none() && t.clone_group.as_deref() == Some(group_id.as_str())));
+        assert_eq!(res.primary.assigned_to.as_deref(), Some("ember"));
+        assert_eq!(res.created.len(), 1);
+        assert_eq!(res.created[0].assigned_to.as_deref(), Some("lens"));
+        for agent in AGENTS {
+            let todo_ids: Vec<i64> = s.available_todo_for(Some(p.id), agent.id).unwrap().into_iter().map(|t| t.id).collect();
+            assert!(!todo_ids.contains(&d.id) && !todo_ids.contains(&res.created[0].id), "agent={} saw draft clone: {todo_ids:?}", agent.id);
+            assert!(s.next_task_matching(Some(p.id), &format!("id:{}", d.id), Some(agent.id)).unwrap().is_none());
+            assert!(s.next_task_matching(Some(p.id), &format!("id:{}", res.created[0].id), Some(agent.id)).unwrap().is_none());
+        }
+        assert!(s.list_tasks(Some(p.id), None).unwrap().iter().all(|t| t.id == blocker.id));
+
+        // Confirming the primary draft opens ALL draft clones in the group atomically and syncs edited fields.
+        let confirmed = s
+            .update_task(
+                d.id,
+                TaskPatch {
+                    draft: Some(false),
+                    title: Some("Final title".into()),
+                    description: Some("Final desc".into()),
+                    tags: Some("x,y".into()),
+                    priority: Some("P1".into()),
+                    waits_on: Some(format!("dashboard#{}", blocker.id)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!confirmed.draft);
+        assert_eq!(confirmed.assigned_to.as_deref(), Some("ember"));
+        let sib = s.get_task(res.created[0].id).unwrap();
+        assert!(!sib.draft);
+        assert_eq!(sib.assigned_to.as_deref(), Some("lens"));
+        assert_eq!(sib.parent_id, None);
+        assert_eq!(sib.title, "Final title");
+        assert_eq!(sib.description, "Final desc");
+        assert_eq!(sib.tags, vec!["x", "y"]);
+        assert_eq!(sib.priority, Some(1));
+        assert_eq!(sib.waiting_on, vec![blocker.id]);
+
+        s.move_task(blocker.id, "done", None).unwrap();
+        let ember_ids: Vec<i64> = s.available_todo_for(Some(p.id), "ember").unwrap().into_iter().map(|t| t.id).collect();
+        let lens_ids: Vec<i64> = s.available_todo_for(Some(p.id), "lens").unwrap().into_iter().map(|t| t.id).collect();
+        let nexus_ids: Vec<i64> = s.available_todo_for(Some(p.id), "nexus").unwrap().into_iter().map(|t| t.id).collect();
+        assert!(ember_ids.contains(&d.id) && !ember_ids.contains(&sib.id));
+        assert!(lens_ids.contains(&sib.id) && !lens_ids.contains(&d.id));
+        assert!(!nexus_ids.contains(&d.id) && !nexus_ids.contains(&sib.id));
+    }
+
+    #[test]
+    fn draft11b_migration_v21_to_v23_backfill_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board21.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        // Run migrations 0..21 (schema v21, before draft and clone_group columns).
+        for (i, sql) in MIGRATIONS[..21].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [(i + 1).to_string()],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO projects (slug, name) VALUES ('mig', 'Mig')", []).unwrap();
+        let pid: i64 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to) VALUES (?1, 'old assigned', 'todo', 1, 'user', 'ember')", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to) VALUES (?1, 'old shared', 'todo', 2, 'user', NULL)", [pid]).unwrap();
+        conn.execute("INSERT INTO tasks (project_id, title, status, position, created_by, assigned_to) VALUES (?1, 'old done', 'done', 1, 'user', 'lens')", [pid]).unwrap();
+        drop(conn);
+
+        let s = Store::open(&db_path, None).unwrap();
+        s.migrate().unwrap();
+        assert_eq!(s.schema_version().unwrap(), 23);
+        assert_eq!(LATEST_SCHEMA_VERSION, 23);
+        assert_eq!(COMPATIBLE_FROM, 4);
+        // Second call is idempotent.
+        s.migrate().unwrap();
+        assert_eq!(s.schema_version().unwrap(), 23);
+
+        let tasks = s.list_tasks(Some(pid), None).unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|t| !t.draft && t.clone_group.is_none()));
+        assert!(s.available_todo_for(Some(pid), "ember").unwrap().iter().any(|t| t.title == "old assigned"));
+        assert!(s.available_todo_for(Some(pid), "forge").unwrap().iter().any(|t| t.title == "old shared"));
     }
 }

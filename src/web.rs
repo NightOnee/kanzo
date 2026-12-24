@@ -777,12 +777,17 @@ struct NewTask {
     assigned_to: Option<String>,
     assign_many: Option<Vec<String>>,
     parent: Option<String>,
+    draft: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct TaskCreated {
     #[serde(flatten)]
     task: store::Task,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clone_group: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    clones: Vec<store::Task>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children: Vec<store::Task>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -815,10 +820,17 @@ async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
                 waits_on: t.waits_on,
                 created_by: Some("user".into()),
                 parent_id,
+                draft: t.draft,
                 ..Default::default()
             };
-            let res = s.create_task_fanout(project.id, &t.title, patch, &many)?;
-            return Ok(TaskCreated { task: res.parent, children: res.children, created: res.created });
+            let res = s.create_task_clones(project.id, &t.title, patch, &many)?;
+            return Ok(TaskCreated {
+                task: res.primary,
+                clone_group: res.clone_group,
+                clones: res.tasks,
+                children: Vec::new(),
+                created: res.created,
+            });
         }
         let patch = TaskPatch {
             description: t.description,
@@ -831,10 +843,17 @@ async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
             created_by: Some("user".into()),
             assigned_to: t.assigned_to,
             parent_id,
+            draft: t.draft,
             ..Default::default()
         };
         let task = s.create_task_in(project.id, &t.title, patch)?;
-        Ok(TaskCreated { task, children: Vec::new(), created: Vec::new() })
+        Ok(TaskCreated {
+            clone_group: task.clone_group.clone(),
+            task,
+            clones: Vec::new(),
+            children: Vec::new(),
+            created: Vec::new(),
+        })
     })
     .await
 }
@@ -862,6 +881,8 @@ async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Respon
 struct TaskReply {
     blocks: Vec<store::TaskLink>,
     children: Vec<store::TaskLink>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    clones: Vec<store::TaskLink>,
     comments: Vec<store::Comment>,
     images: Vec<store::Image>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -874,9 +895,11 @@ async fn get_task(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |_, s| {
         let task = s.get_task(id)?;
         let parent = task.parent_id.map(|pid| s.parent_link(pid)).transpose()?.flatten();
+        let clones = task.clone_group.as_deref().map(|g| s.clone_links(g)).transpose()?.unwrap_or_default();
         Ok(TaskReply {
             blocks: s.task_links(id, true)?,
             children: s.child_links(id)?,
+            clones,
             comments: s.list_comments(id)?,
             images: s.list_images(id)?,
             parent,
@@ -901,6 +924,7 @@ struct Patch {
     assigned_to: Option<String>,
     assign_many: Option<Vec<String>>,
     parent: Option<String>,
+    draft: Option<bool>,
 }
 
 async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Patch>) -> Response {
@@ -911,7 +935,7 @@ async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Pat
             if p.assigned_to.as_deref().is_some_and(|a| !a.trim().is_empty()) {
                 return Err(store::Error::Invalid("pass either assigned_to or assign_many, not both".into()));
             }
-            let res = s.update_task_fanout(
+            let res = s.update_task_clones(
                 id,
                 TaskPatch {
                     title: p.title,
@@ -928,11 +952,18 @@ async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Pat
                     created_by: None,
                     assigned_to: None,
                     parent_id,
+                    draft: p.draft,
                 },
                 &many,
                 None,
             )?;
-            return Ok(TaskCreated { task: res.parent, children: res.children, created: res.created });
+            return Ok(TaskCreated {
+                task: res.primary,
+                clone_group: res.clone_group,
+                clones: res.tasks,
+                children: Vec::new(),
+                created: res.created,
+            });
         }
         let task = s.update_task(
             id,
@@ -951,9 +982,16 @@ async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Pat
                 created_by: None,
                 assigned_to: p.assigned_to,
                 parent_id,
+                draft: p.draft,
             },
         )?;
-        Ok(TaskCreated { task, children: Vec::new(), created: Vec::new() })
+        Ok(TaskCreated {
+            clone_group: task.clone_group.clone(),
+            task,
+            clones: Vec::new(),
+            children: Vec::new(),
+            created: Vec::new(),
+        })
     })
     .await
 }
@@ -1796,6 +1834,11 @@ mod tests {
             for needle in [
                 r#"<select class="field" id="p-assigned">"#,
                 r#"(not assigned)"#,
+                r#"id="p-confirm""#,
+                r#"id="p-draft-bar""#,
+                r#"id="p-draft-status""#,
+                r#"id="p-confirm-hint""#,
+                r#"Draft — agents cannot see this task yet"#,
                 r#"id="p-from""#,
                 r#"data-prop="assigned""#,
                 r#"data-prop="from""#,
@@ -1810,6 +1853,11 @@ mod tests {
             for needle in [
                 r#"#p-assigned"#,
                 r#"#p-from"#,
+                r#"#p-confirm"#,
+                r#"confirmDraft"#,
+                r#"updateDraftUi"#,
+                r#"draft: true"#,
+                r#"draft: false"#,
                 r#""Assigned""#,
                 r#"patchTask({ assigned_to: val })"#,
                 r#"(not assigned)"#,
@@ -1817,11 +1865,20 @@ mod tests {
                 r#"ASSIGN_UNASSIGNED"#,
                 r#"ASSIGN_SHARED"#,
                 r#"draftTask"#,
-                r#"finalizeDraft"#,
                 r#"state.board.agents"#,
                 r#"{0} (unknown)"#,
             ] {
                 assert!(js.contains(needle), "missing {needle} in /app.js");
+            }
+
+            let (code, zh) = get(port, "/i18n/zh-cn.js").await;
+            assert_eq!(code, 200);
+            for needle in [
+                r#""Confirm": "确认""#,
+                r#""Draft — agents cannot see this task yet":"#,
+                r#""Choose an agent or Anyone (shared) to confirm":"#,
+            ] {
+                assert!(zh.contains(needle), "missing {needle} in /i18n/zh-cn.js");
             }
 
             let (_, board) = get_from(&home, "/api/board").await;
@@ -2170,7 +2227,7 @@ mod tests {
     }
 
     #[test]
-    fn fanout_web_api_and_panel_ui() {
+    fn clones_web_api_and_panel_ui() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
@@ -2184,6 +2241,8 @@ mod tests {
                 r#"id="p-assign-many""#,
                 r#"id="p-assign-list""#,
                 r#"id="p-assign-apply""#,
+                r#"id="p-clone-row""#,
+                r#"id="p-clones""#,
                 r#"id="p-parent-row""#,
                 r#"id="p-children-row""#,
             ] {
@@ -2191,7 +2250,7 @@ mod tests {
             }
             let (code, js) = get(port, "/app.js").await;
             assert_eq!(code, 200);
-            for needle in ["assign_many", "subtasksChip", "parentChip", "#p-children"] {
+            for needle in ["assign_many", "cloneChip", "draftDeleteIds", "#p-clones", "subtasksChip", "parentChip"] {
                 assert!(js.contains(needle), "missing {needle} in /app.js");
             }
 
@@ -2223,74 +2282,97 @@ mod tests {
                 assigned_to: None,
                 assign_many: Some(vec!["lens".into(), "forge".into(), "kai".into()]),
                 parent: None,
+                draft: None,
             };
             let res = create_task(State(Arc::new(home.clone())), Json(req)).await;
             assert_eq!(res.status(), StatusCode::OK);
             let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
             let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let pid = created["id"].as_i64().unwrap();
-            let children = created["children"].as_array().unwrap();
-            assert_eq!(children.len(), 3);
+            let group_id = created["clone_group"].as_str().expect("clone_group in response").to_string();
+            let clones = created["clones"].as_array().unwrap();
+            assert_eq!(clones.len(), 3);
+            assert!(created.get("children").is_none());
             assert_eq!(created["status"], "todo");
+            let c0 = clones[0]["id"].as_i64().unwrap();
+            let c1 = clones[1]["id"].as_i64().unwrap();
+            let c2 = clones[2]["id"].as_i64().unwrap();
+            for c in clones {
+                assert!(c.get("parent_id").is_none() || c["parent_id"].is_null());
+                assert_eq!(c["title"], "Parallel work");
+                assert_eq!(c["description"], "Do X");
+                assert_eq!(c["clone_group"], group_id);
+            }
 
-            let (_, detail) = get_from(&home, &format!("/api/tasks/{pid}")).await;
-            assert_eq!(detail["children"].as_array().unwrap().len(), 3);
-            assert_eq!(detail["children"][0]["assigned_to"], "lens");
+            let (_, detail) = get_from(&home, &format!("/api/tasks/{c0}")).await;
+            assert_eq!(detail["clones"].as_array().unwrap().len(), 3);
+            assert_eq!(detail["clones"][0]["assigned_to"], "lens");
+            assert!(detail.get("parent").is_none());
 
-            let c0 = children[0]["id"].as_i64().unwrap();
-            let c1 = children[1]["id"].as_i64().unwrap();
-            let c2 = children[2]["id"].as_i64().unwrap();
-            let (_, child_detail) = get_from(&home, &format!("/api/tasks/{c0}")).await;
-            assert_eq!(child_detail["parent"]["id"], pid);
-
-            // Duplicate assign_many adds 0 children; single assigned_to on parent is rejected.
-            let patch_parent = format!("PATCH /api/tasks/{pid} HTTP/1.0\r\nHost: 127.0.0.1:PORT");
+            // Duplicate assign_many adds 0 clones; adding nexus adds only 1 clone.
+            let patch_c0 = format!("PATCH /api/tasks/{c0} HTTP/1.0\r\nHost: 127.0.0.1:PORT");
             assert_eq!(
-                status(&home, Net::Private, &[], None, &patch_parent, r#"{"assign_many":["lens","forge"]}"#).await,
+                status(&home, Net::Private, &[], None, &patch_c0, r#"{"assign_many":["lens","forge"]}"#).await,
                 "200"
             );
-            assert_eq!(home.store().unwrap().child_links(pid).unwrap().len(), 3);
+            assert_eq!(home.store().unwrap().clone_links(&group_id).unwrap().len(), 3);
             assert_eq!(
-                status(&home, Net::Private, &[], None, &patch_parent, r#"{"assigned_to":"lens"}"#).await,
-                "400"
+                status(&home, Net::Private, &[], None, &patch_c0, r#"{"assign_many":["lens","nexus"]}"#).await,
+                "200"
             );
+            assert_eq!(home.store().unwrap().clone_links(&group_id).unwrap().len(), 4);
 
-            // Sync lifecycle: c0 doing -> parent doing; c0/c1 done + c2 review -> still doing; c2 done -> parent done.
-            status(
-                &home,
-                Net::Private,
-                &[],
-                None,
-                &format!("PATCH /api/tasks/{c0} HTTP/1.0\r\nHost: 127.0.0.1:PORT"),
-                r#"{"status":"doing"}"#,
-            )
-            .await;
-            assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "doing");
+            // Clones live independently: changing c0 to done leaves c1 and c2 in todo.
+            status(&home, Net::Private, &[], None, &patch_c0, r#"{"status":"done"}"#).await;
+            assert_eq!(home.store().unwrap().get_task(c0).unwrap().status, "done");
+            assert_eq!(home.store().unwrap().get_task(c1).unwrap().status, "todo");
+            assert_eq!(home.store().unwrap().get_task(c2).unwrap().status, "todo");
 
-            for (cid, st) in [(c0, "done"), (c1, "done"), (c2, "review")] {
-                let b = format!(r#"{{"status":"{st}"}}"#);
+            // Draft clone group via web API: invisible until confirm, or deleted cleanly via bulk delete.
+            let draft_req = NewTask {
+                project: "api".into(),
+                title: "Draft clone".into(),
+                description: Some("Hidden".into()),
+                status: None,
+                tags: None,
+                url: None,
+                priority: None,
+                human: None,
+                waits_on: None,
+                assigned_to: None,
+                assign_many: Some(vec!["lens".into(), "nexus".into()]),
+                parent: None,
+                draft: Some(true),
+            };
+            let draft_res = create_task(State(Arc::new(home.clone())), Json(draft_req)).await;
+            assert_eq!(draft_res.status(), StatusCode::OK);
+            let draft_body = axum::body::to_bytes(draft_res.into_body(), 1 << 16).await.unwrap();
+            let draft_created: serde_json::Value = serde_json::from_slice(&draft_body).unwrap();
+            let draft_ids: Vec<i64> = draft_created["clones"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(draft_ids.len(), 2);
+            let (_, board) = get_from(&home, "/api/board?done=all").await;
+            assert!(!board["tasks"].as_array().unwrap().iter().any(|t| t["title"] == "Draft clone"));
+            let bulk = "POST /api/tasks/bulk HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
                 status(
                     &home,
                     Net::Private,
                     &[],
                     None,
-                    &format!("PATCH /api/tasks/{cid} HTTP/1.0\r\nHost: 127.0.0.1:PORT"),
-                    &b,
+                    bulk,
+                    &format!(r#"{{"ids":{draft_ids:?},"delete":true}}"#)
                 )
-                .await;
+                .await,
+                "200"
+            );
+            for did in draft_ids {
+                let (code, _) = get_from(&home, &format!("/api/tasks/{did}")).await;
+                assert_eq!(code, "404");
             }
-            assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "doing");
-
-            status(
-                &home,
-                Net::Private,
-                &[],
-                None,
-                &format!("PATCH /api/tasks/{c2} HTTP/1.0\r\nHost: 127.0.0.1:PORT"),
-                r#"{"status":"done"}"#,
-            )
-            .await;
-            assert_eq!(home.store().unwrap().get_task(pid).unwrap().status, "done");
         });
     }
 
@@ -2363,6 +2445,96 @@ mod tests {
             assert_eq!(status(&home, Net::Private, &[], None, &move_req, r#"{"status":"review"}"#).await, "200");
             assert_eq!(s.get_task(t.id).unwrap().status, "review");
             assert!(s.list_comments(t.id).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn draft11_web_create_confirm_delete_and_board_excludes_draft() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = test_home(&tmp);
+            let s = home.store().unwrap();
+            assert!(!s.statuses().iter().any(|st| st == "backlog"));
+            let p = s.create_project("dashboard", "", None).unwrap();
+
+            let post = "POST /api/tasks HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
+                status(&home, Net::Private, &[], None, post, r#"{"project":"dashboard","title":"New task","draft":true}"#)
+                    .await,
+                "200"
+            );
+            let (code, detail) = get_from(&home, "/api/tasks/1").await;
+            assert_eq!(code, "200");
+            assert_eq!(detail["task"]["draft"], true);
+            assert_eq!(detail["task"]["status"], "todo");
+            assert!(detail["task"].get("assigned_to").is_none());
+
+            // /api/board excludes drafts so unmodified watchdogs never see them.
+            let (_, board) = get_from(&home, "/api/board?done=all").await;
+            assert!(board["tasks"].as_array().unwrap().is_empty());
+
+            // Confirm with (not assigned) is rejected and stays draft.
+            let patch = "PATCH /api/tasks/1 HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(status(&home, Net::Private, &[], None, patch, r#"{"draft":false}"#).await, "400");
+            assert!(s.get_task(1).unwrap().draft);
+
+            // Confirm with explicit shared ("") + edits saves everything atomically.
+            assert_eq!(
+                status(
+                    &home,
+                    Net::Private,
+                    &[],
+                    None,
+                    patch,
+                    r#"{"draft":false,"assigned_to":"","title":"Confirmed shared","description":"Ready"}"#
+                )
+                .await,
+                "200"
+            );
+            let (_, detail) = get_from(&home, "/api/tasks/1").await;
+            assert_eq!(detail["task"]["draft"], false);
+            assert_eq!(detail["task"]["title"], "Confirmed shared");
+            let (_, board) = get_from(&home, "/api/board?done=all").await;
+            assert_eq!(board["tasks"].as_array().unwrap().len(), 1);
+            assert_eq!(board["tasks"][0]["draft"], false);
+
+            // Another draft: edit + comment -> still draft; delete -> 404.
+            assert_eq!(
+                status(&home, Net::Private, &[], None, post, r#"{"project":"dashboard","title":"Temp","draft":true}"#)
+                    .await,
+                "200"
+            );
+            let patch2 = "PATCH /api/tasks/2 HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(
+                status(&home, Net::Private, &[], None, patch2, r#"{"title":"Edited temp","description":"Typing"}"#).await,
+                "200"
+            );
+            let comment2 = "POST /api/tasks/2/comments HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(status(&home, Net::Private, &[], None, comment2, r#"{"body":"Draft comment"}"#).await, "200");
+            assert!(s.get_task(2).unwrap().draft);
+
+            // Export omits draft task and JSON includes draft:false on confirmed task.
+            let json_path = tmp.path().join("export.json");
+            let md_path = tmp.path().join("export.md");
+            crate::export::export(&home, crate::export::Format::Json, None, Some(&json_path)).unwrap();
+            crate::export::export(&home, crate::export::Format::Markdown, None, Some(&md_path)).unwrap();
+            let exported_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+            let exported_tasks = exported_json["projects"][0]["tasks"].as_array().unwrap();
+            assert_eq!(exported_tasks.len(), 1);
+            assert_eq!(exported_tasks[0]["draft"], false);
+            assert_eq!(exported_json["projects"][0]["total"], 1);
+            let exported_md = std::fs::read_to_string(&md_path).unwrap();
+            assert!(exported_md.contains("Confirmed shared"));
+            assert!(!exported_md.contains("Edited temp"));
+            assert!(exported_md.contains("1 open of 1 task."));
+
+            // Delete unconfirmed draft -> GET 404.
+            let del2 = "DELETE /api/tasks/2 HTTP/1.0\r\nHost: 127.0.0.1:PORT";
+            assert_eq!(status(&home, Net::Private, &[], None, del2, "").await, "200");
+            let (code, _) = get_from(&home, "/api/tasks/2").await;
+            assert_eq!(code, "404");
+            assert_eq!(s.list_tasks(Some(p.id), None).unwrap().len(), 1);
         });
     }
 }

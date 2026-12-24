@@ -236,6 +236,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 assigned_to,
                 assign_many,
                 parent,
+                draft: None,
             };
             println!("{}", mcp::add(home, args).await.map_err(anyhow::Error::msg)?);
             Ok(())
@@ -330,6 +331,7 @@ fn new_tasks_for_agent<'a>(todo_tasks: &'a [Task], agent: &str, seen: &mut HashS
     for task in todo_tasks {
         if task.status != "todo"
             || task.human
+            || task.draft
             || !task.waiting_on.is_empty()
             || task.children_total > 0
             || task.missing_children > 0
@@ -462,6 +464,8 @@ mod tests {
             step_from: Some("khai".into()),
             last_actor: None,
             auto_hops: 0,
+            draft: false,
+            clone_group: None,
             status: "todo".into(),
             position: id as f64,
             created_at: "2026-12-23T08:00:00Z".into(),
@@ -545,5 +549,18 @@ mod tests {
         let mut seen2 = HashSet::new();
         let kai_ids: Vec<i64> = new_tasks_for_agent(&tasks, "kai", &mut seen2).into_iter().map(|t| t.id).collect();
         assert_eq!(kai_ids, vec![13]);
+    }
+
+    #[test]
+    fn watch_skips_draft_tasks() {
+        let mut seen = HashSet::new();
+        let mut draft = sample_task(20, Some("lens"), vec![], false);
+        draft.draft = true;
+        let mut shared_draft = sample_task(21, None, vec![], false);
+        shared_draft.draft = true;
+        let ready = sample_task(22, Some("lens"), vec![], false);
+        let ids: Vec<i64> =
+            new_tasks_for_agent(&[draft, shared_draft, ready], "lens", &mut seen).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![22]);
     }
 }

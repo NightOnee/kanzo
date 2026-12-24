@@ -70,6 +70,9 @@ struct TaskOut {
     last_actor: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     auto_hops: i64,
+    draft: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clone_group: Option<String>,
     waits_on: Vec<String>,
     images: Vec<String>,
     status: String,
@@ -104,6 +107,8 @@ impl TaskOut {
             step_from: task.step_from,
             last_actor: task.last_actor,
             auto_hops: task.auto_hops,
+            draft: task.draft,
+            clone_group: task.clone_group,
             waits_on,
             images,
             status: task.status,
@@ -141,7 +146,7 @@ fn collect(store: &Store, only: Option<&str>, images: &Path) -> Result<Board> {
         None => store.list_projects()?,
     };
     let mut out = Vec::new();
-    for project in projects {
+    for mut project in projects {
         let mut tasks = Vec::new();
         for task in store.list_tasks(Some(project.id), None)? {
             let comments = store.list_comments(task.id)?;
@@ -149,6 +154,9 @@ fn collect(store: &Store, only: Option<&str>, images: &Path) -> Result<Board> {
             let waits = store.task_links(task.id, false)?.into_iter().map(|t| format!("{}#{}", t.project, t.id));
             tasks.push(TaskOut::new(task, comments, paths.collect(), waits.collect()));
         }
+        // Keep exported project counts consistent when draft tasks are omitted.
+        project.total = tasks.len() as i64;
+        project.open = tasks.iter().filter(|t| !store::FINISHED.contains(&t.status.as_str())).count() as i64;
         out.push(ProjectOut { project, tasks });
     }
     Ok(Board { exported_at: store.now()?, statuses: store.statuses().to_vec(), projects: out })
@@ -216,6 +224,9 @@ fn markdown(board: &Board) -> String {
                 }
                 if t.auto_hops > 0 {
                     let _ = writeln!(md, "Auto hops: {}.", t.auto_hops);
+                }
+                if let Some(group) = &t.clone_group {
+                    let _ = writeln!(md, "Clone group: {group}.");
                 }
                 if let Some(pid) = t.parent_id {
                     let _ = writeln!(md, "Parent: #{pid}.");
