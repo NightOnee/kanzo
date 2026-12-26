@@ -189,7 +189,7 @@ const MIGRATIONS: &[&str] = &[
     // Flat step tracking directly on tasks (no separate steps table, keeps 4 standard statuses and COMPATIBLE_FROM = 4).
     // Eager backfill runs once in this migration transaction:
     // - step_from = coalesce(NULLIF(trim(created_by),''), 'user')
-    // - last_actor = taken_by (when doing) -> latest comment author in the 6 AGENTS -> assigned_to
+    // - last_actor = taken_by (when doing) -> latest comment author in AGENTS -> assigned_to
     // events_task_updated also watches step_seq and step_from so /api/events reflects handoffs.
     "ALTER TABLE tasks ADD COLUMN step_seq INTEGER NOT NULL DEFAULT 1;
      ALTER TABLE tasks ADD COLUMN step_from TEXT;
@@ -576,8 +576,8 @@ pub struct Agent {
 }
 
 /// Canonical active agents from the registry (`Agents/00-trung-tam.md`).
-/// Retired agents (`orion`, `atlas`) and Antigravity agents (`an`, `minh`, `phong`,
-/// which do not self-claim via Kanzo) are excluded — only the 6 Hermes agents remain.
+/// Retired agents (`orion`, `atlas`) are excluded. Hermes assistants and their
+/// co-located Antigravity workers all poll/claim Kanzo directly, so all 9 are active.
 /// Single source of truth for backend validation and the web UI selector (`/api/board`).
 /// Order matters (UI lists): grouped by machine — VPS, home PC, office PC,
 /// Ember host — alphabetical by id within each machine. Keep this order when
@@ -589,10 +589,13 @@ pub const AGENTS: &[Agent] = &[
     Agent { id: "lens", label: "lens — Lens (Hermes, VPS)" },
     // Home PC (DESKTOP-T94QU8R)
     Agent { id: "kai", label: "kai — Kai (Hermes, máy ở nhà)" },
+    Agent { id: "minh", label: "minh — Minh (Antigravity, máy ở nhà)" },
     // Office PC (HAIDUONG-CQ)
+    Agent { id: "an", label: "an — An (Antigravity, máy cơ quan)" },
     Agent { id: "nexus", label: "nexus — Nexus (Hermes, máy cơ quan)" },
-    // Ember host (nan-kd-trang)
+    // Dashboard Windows PC (nan-kd-trang)
     Agent { id: "ember", label: "ember — Ember (Hermes, nan-kd-trang)" },
+    Agent { id: "phong", label: "phong — Phong (Antigravity, nan-kd-trang)" },
 ];
 
 /// What a task shows besides its id, title and status; each can be turned off in Settings.
@@ -5331,25 +5334,19 @@ mod tests {
     #[test]
     fn assigned_to_validates_against_canonical_agents() {
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
-        assert_eq!(ids, vec!["forge", "khai", "lens", "kai", "nexus", "ember"]);
-        assert!(
-            !ids.contains(&"orion")
-                && !ids.contains(&"atlas")
-                && !ids.contains(&"an")
-                && !ids.contains(&"minh")
-                && !ids.contains(&"phong")
-        );
+        assert_eq!(ids, vec!["forge", "khai", "lens", "kai", "minh", "an", "nexus", "ember", "phong"]);
+        assert!(!ids.contains(&"orion") && !ids.contains(&"atlas"));
 
         let (_dir, s) = store();
         let p = s.create_project("api", "", None).unwrap();
 
-        // Rejects unknown, retired, and removed Antigravity names on create without inserting a row.
-        for bad in ["khaii", "orion", "atlas", "an", "minh", "phong", "hermes-agent", "agent", "Đức"] {
+        // Rejects unknown and retired names on create without inserting a row.
+        for bad in ["khaii", "orion", "atlas", "hermes-agent", "agent", "Đức"] {
             let err = s
                 .create_task_in(p.id, "Bad", TaskPatch { assigned_to: Some(bad.into()), ..Default::default() })
                 .unwrap_err();
             assert!(
-                matches!(err, Error::Invalid(ref m) if m.contains("unknown agent") && m.contains("forge, khai, lens, kai, nexus, ember")),
+                matches!(err, Error::Invalid(ref m) if m.contains("unknown agent") && m.contains("forge, khai, lens, kai, minh, an, nexus, ember, phong")),
                 "bad={bad}: {err}"
             );
         }
@@ -6357,7 +6354,7 @@ mod tests {
         assert_eq!((by_title("todo shared").step_from.as_deref(), by_title("todo shared").last_actor.as_deref()), (Some("user"), None));
         assert_eq!(by_title("doing taken").last_actor.as_deref(), Some("nexus"));
         assert_eq!(by_title("doing untaken").last_actor.as_deref(), Some("forge"));
-        // Latest comment from the 6 AGENTS wins over assigned_to (ignores "me").
+        // Latest comment from AGENTS wins over assigned_to (ignores "me").
         assert_eq!(by_title("review esc").last_actor.as_deref(), Some("lens"));
         assert_eq!(by_title("review plain").last_actor.as_deref(), Some("kai"));
         assert_eq!(by_title("human task").human, true);
