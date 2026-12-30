@@ -584,6 +584,7 @@ pub struct Agent {
 /// adding agents.
 pub const AGENTS: &[Agent] = &[
     // VPS
+    Agent { id: "agy-cli", label: "agy-cli — AGY CLI (Antigravity CLI, VPS)" },
     Agent { id: "forge", label: "forge — Forge (Hermes, VPS)" },
     Agent { id: "khai", label: "khai — Khải (Hermes, VPS)" },
     Agent { id: "lens", label: "lens — Lens (Hermes, VPS)" },

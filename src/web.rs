@@ -1884,7 +1884,7 @@ mod tests {
             let (_, board) = get_from(&home, "/api/board").await;
             let agents = board["agents"].as_array().expect("board.agents array");
             let ids: Vec<&str> = agents.iter().map(|a| a["id"].as_str().unwrap()).collect();
-            assert_eq!(ids, vec!["forge", "khai", "lens", "kai", "nexus", "ember"]);
+            assert_eq!(ids, vec!["agy-cli", "forge", "khai", "lens", "kai", "minh", "an", "nexus", "ember", "phong"]);
             assert!(agents.iter().any(|a| a["id"] == "lens" && a["label"] == "lens — Lens (Hermes, VPS)"));
 
             let post = "POST /api/tasks HTTP/1.0\r\nHost: 127.0.0.1:PORT";
