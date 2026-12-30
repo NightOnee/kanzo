@@ -426,6 +426,14 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .comment .remove .icon svg { width: 14px; height: 14px; }
 @media (hover: none) { .comment .remove { visibility: visible; } }
 .comment .who b { color: var(--text); font-weight: 600; }
+.artifact-list { display: flex; flex-direction: column; gap: 6px; }
+.artifact-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--field); font-size: 12px; }
+.artifact-label { font-weight: 600; color: var(--text); }
+.artifact-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; background: var(--hover); color: var(--text); padding: 2px 6px; border-radius: 6px; word-break: break-all; cursor: pointer; border: 0; }
+.artifact-hash { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--muted); background: var(--hover); padding: 2px 6px; border-radius: 6px; cursor: pointer; border: 0; }
+.artifact-meta { color: var(--faint); font-size: 11px; margin-left: auto; }
+.artifact-item .remove { visibility: hidden; margin-left: 2px; }
+.artifact-item:hover .remove { visibility: visible; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
 .thumbs:empty { display: none; }
 #p-images { margin-top: 10px; }
@@ -700,6 +708,10 @@ html:not(.ready) aside { visibility: hidden; }
       <textarea class="inline desc-input" id="p-desc" rows="1" placeholder="Add a description (Markdown)"></textarea>
       <div class="inline md desc-view" id="p-desc-view" tabindex="0" role="button" aria-label="Edit description" hidden></div>
       <div class="thumbs" id="p-images"></div>
+    </div>
+    <div class="section" id="p-artifacts-section" hidden>
+      <h3>Artifacts <span class="count" id="p-artifact-count"></span></h3>
+      <div class="artifact-list" id="p-artifacts"></div>
     </div>
     <div class="section" data-prop="comments">
       <h3>Comments <span class="count" id="p-comment-count"></span></h3>

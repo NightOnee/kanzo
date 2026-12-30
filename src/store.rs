@@ -245,6 +245,25 @@ const MIGRATIONS: &[&str] = &[
          INSERT INTO events (kind, task_id, project_id, project, status_to)
          VALUES ('task.updated', new.id, new.project_id, (SELECT slug FROM projects WHERE id = new.project_id), new.status);
      END;",
+    // Migration 24: structured task artifacts/receipts ({label, path, sha256, url}).
+    "CREATE TABLE task_artifacts (
+         id         INTEGER PRIMARY KEY AUTOINCREMENT,
+         task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+         comment_id INTEGER REFERENCES comments(id) ON DELETE SET NULL,
+         label      TEXT NOT NULL DEFAULT '',
+         path       TEXT NOT NULL DEFAULT '',
+         sha256     TEXT NOT NULL DEFAULT '',
+         url        TEXT NOT NULL DEFAULT '',
+         created_by TEXT NOT NULL DEFAULT '',
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+     );
+     CREATE INDEX task_artifacts_by_task ON task_artifacts(task_id);
+     CREATE TRIGGER task_artifacts_insert AFTER INSERT ON task_artifacts BEGIN
+         UPDATE meta SET value = value + 1 WHERE key = 'changes';
+     END;
+     CREATE TRIGGER task_artifacts_delete AFTER DELETE ON task_artifacts BEGIN
+         UPDATE meta SET value = value + 1 WHERE key = 'changes';
+     END;",
 ];
 
 /// Default age after which a task in `doing` is considered stale and returned to `todo`.
@@ -517,6 +536,41 @@ pub struct Image {
     pub file: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Artifact {
+    pub id: i64,
+    pub task_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct NewArtifact {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// Hard caps on structured artifacts per request to keep the DB and MCP replies compact.
+pub const MAX_ARTIFACTS_PER_CALL: usize = 20;
+const ARTIFACT_LABEL_MAX: usize = 200;
+const ARTIFACT_PATH_MAX: usize = 1024;
+
 #[derive(Debug, Default)]
 pub struct TaskPatch {
     pub title: Option<String>,
@@ -573,30 +627,33 @@ pub const FINISHED: [&str; 2] = [DONE, CLOSED];
 pub struct Agent {
     pub id: &'static str,
     pub label: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
-/// Canonical active agents from the registry (`Agents/00-trung-tam.md`).
-/// Retired agents (`orion`, `atlas`) are excluded. Hermes assistants and their
-/// co-located Antigravity workers all poll/claim Kanzo directly, so all 9 are active.
+/// Canonical agents from the registry (`Agents/00-trung-tam.md`).
+/// Earlier retired agents (`orion`, `atlas`) are excluded. `forge` stays with
+/// `retired: true` so historical tasks/comments still resolve cleanly while new
+/// assignments and the web picker steer work to active agents (`agy-cli`, etc.).
 /// Single source of truth for backend validation and the web UI selector (`/api/board`).
 /// Order matters (UI lists): grouped by machine — VPS, home PC, office PC,
 /// Ember host — alphabetical by id within each machine. Keep this order when
 /// adding agents.
 pub const AGENTS: &[Agent] = &[
     // VPS
-    Agent { id: "agy-cli", label: "agy-cli — AGY CLI (Antigravity CLI, VPS)" },
-    Agent { id: "forge", label: "forge — Forge (Hermes, VPS)" },
-    Agent { id: "khai", label: "khai — Khải (Hermes, VPS)" },
-    Agent { id: "lens", label: "lens — Lens (Hermes, VPS)" },
+    Agent { id: "agy-cli", label: "agy-cli — AGY CLI (Antigravity CLI, VPS)", retired: false },
+    Agent { id: "forge", label: "forge — Forge (retired, use agy-cli)", retired: true },
+    Agent { id: "khai", label: "khai — Khải (Hermes, VPS)", retired: false },
+    Agent { id: "lens", label: "lens — Lens (Hermes, VPS)", retired: false },
     // Home PC (DESKTOP-T94QU8R)
-    Agent { id: "kai", label: "kai — Kai (Hermes, máy ở nhà)" },
-    Agent { id: "minh", label: "minh — Minh (Antigravity, máy ở nhà)" },
+    Agent { id: "kai", label: "kai — Kai (Hermes, máy ở nhà)", retired: false },
+    Agent { id: "minh", label: "minh — Minh (Antigravity, máy ở nhà)", retired: false },
     // Office PC (HAIDUONG-CQ)
-    Agent { id: "an", label: "an — An (Antigravity, máy cơ quan)" },
-    Agent { id: "nexus", label: "nexus — Nexus (Hermes, máy cơ quan)" },
+    Agent { id: "an", label: "an — An (Antigravity, máy cơ quan)", retired: false },
+    Agent { id: "nexus", label: "nexus — Nexus (Hermes, máy cơ quan)", retired: false },
     // Dashboard Windows PC (nan-kd-trang)
-    Agent { id: "ember", label: "ember — Ember (Hermes, nan-kd-trang)" },
-    Agent { id: "phong", label: "phong — Phong (Antigravity, nan-kd-trang)" },
+    Agent { id: "ember", label: "ember — Ember (Hermes, nan-kd-trang)", retired: false },
+    Agent { id: "phong", label: "phong — Phong (Antigravity, nan-kd-trang)", retired: false },
 ];
 
 /// What a task shows besides its id, title and status; each can be turned off in Settings.
@@ -1385,6 +1442,9 @@ impl Store {
         let created_by = patch.created_by.as_deref().map(str::trim).filter(|n| !n.is_empty());
         let step_from = created_by.map(normalize_actor).unwrap_or_else(|| "user".into());
         let assigned_to = patch.assigned_to.as_deref().map(clean_assigned_to).transpose()?.flatten();
+        if let Some(a) = assigned_to {
+            ensure_assignable(a, None)?;
+        }
         let parent_id = patch.parent_id.flatten();
         let draft = patch.draft.unwrap_or(false);
         let id = self.write(|c| {
@@ -1448,6 +1508,9 @@ impl Store {
         agents: &[String],
     ) -> Result<CloneResult> {
         let cleaned = clean_assigned_list(agents)?;
+        for agent in &cleaned {
+            ensure_assignable(agent, None)?;
+        }
         if cleaned.len() <= 1 {
             if let Some(single) = cleaned.first() {
                 patch.assigned_to = Some((*single).to_string());
@@ -1799,13 +1862,14 @@ impl Store {
         next_to: &str,
         comment_body: Option<&str>,
         url: Option<&str>,
+        artifacts: &[NewArtifact],
         auto_routed: bool,
     ) -> Result<bool> {
         let new_seq = current.step_seq + 1;
         let position_todo = Self::end_of_column(c, STATUSES[0], current.id)?;
         let position_review = Self::end_of_column(c, STATUSES[2], current.id)?;
         let tripped = current.auto_hops >= MAX_AUTO_HANDOFFS;
-        if tripped {
+        let comment_id = if tripped {
             c.execute(
                 &format!(
                     "UPDATE tasks SET status = ?1, position = ?2, escalated = 1, assigned_to = ?3, \
@@ -1814,13 +1878,15 @@ impl Store {
                 ),
                 params![STATUSES[2], position_review, next_to, caller, new_seq, url, current.id],
             )?;
-            if let Some(body) = comment_body {
-                Self::insert_comment(c, current.id, caller, body)?;
-            }
+            let cm_id = match comment_body {
+                Some(body) => Some(Self::insert_comment(c, current.id, caller, body)?),
+                None => None,
+            };
             let sys = format!(
                 "Step {new_seq}: auto-handoff limit ({MAX_AUTO_HANDOFFS}) reached ({caller} -> {next_to}); escalated to user for decision."
             );
             Self::insert_comment(c, current.id, "kanzo", &sys)?;
+            cm_id
         } else {
             let new_hops = current.auto_hops + 1;
             c.execute(
@@ -1831,16 +1897,19 @@ impl Store {
                 ),
                 params![STATUSES[0], position_todo, next_to, caller, new_seq, new_hops, url, current.id],
             )?;
-            if let Some(body) = comment_body {
-                Self::insert_comment(c, current.id, caller, body)?;
-            }
+            let cm_id = match comment_body {
+                Some(body) => Some(Self::insert_comment(c, current.id, caller, body)?),
+                None => None,
+            };
             let sys = if auto_routed {
                 format!("Step {new_seq}: auto-routed from review to todo ({caller} -> {next_to}).")
             } else {
                 format!("Step {new_seq}: handed off from {caller} to {next_to}.")
             };
             Self::insert_comment(c, current.id, "kanzo", &sys)?;
-        }
+            cm_id
+        };
+        Self::insert_artifacts_in(c, current.id, comment_id, caller, artifacts)?;
         if let Some(pid) = current.parent_id {
             Self::sync_parent_status(c, pid)?;
         }
@@ -1855,6 +1924,7 @@ impl Store {
         caller: &str,
         comment_body: Option<&str>,
         url: Option<&str>,
+        artifacts: &[NewArtifact],
     ) -> Result<()> {
         let holder = valid_agent_id(Some(caller))
             .or_else(|| valid_agent_id(current.taken_by.as_deref()))
@@ -1875,16 +1945,18 @@ impl Store {
             ),
             params![STATUSES[2], position, holder, last_actor, url, current.id],
         )?;
-        if let Some(body) = comment_body {
-            Self::insert_comment(c, current.id, caller, body)?;
-        }
+        let cm_id = match comment_body {
+            Some(body) => Some(Self::insert_comment(c, current.id, caller, body)?),
+            None => None,
+        };
+        Self::insert_artifacts_in(c, current.id, cm_id, caller, artifacts)?;
         if let Some(pid) = current.parent_id {
             Self::sync_parent_status(c, pid)?;
         }
         Ok(())
     }
 
-    /// Atomic MCP tool: hand a task off from `caller` to another canonical agent `next_to`.
+    /// Atomic MCP tool: hand a task off from `caller` to another active canonical agent `next_to`.
     pub fn handoff_task(
         &self,
         id: i64,
@@ -1893,13 +1965,26 @@ impl Store {
         comment_body: &str,
         url: Option<&str>,
     ) -> Result<HandoffResult> {
+        self.handoff_task_with_artifacts(id, caller, next_to, comment_body, url, &[])
+    }
+
+    pub fn handoff_task_with_artifacts(
+        &self,
+        id: i64,
+        caller: &str,
+        next_to: &str,
+        comment_body: &str,
+        url: Option<&str>,
+        artifacts: &[NewArtifact],
+    ) -> Result<HandoffResult> {
         let caller = clean_required_agent(caller, "caller")?;
-        let next_to = clean_required_agent(next_to, "next_to")?;
+        let next_to = clean_assignable_agent(next_to, "next_to")?;
         if caller == next_to {
             return Err(Error::Invalid(format!("cannot hand off a task to yourself ({caller})")));
         }
         let comment = check_handoff(&NewComment { author: caller, body: comment_body })?;
         let clean_url = url.map(clean_url).transpose()?;
+        let clean_arts = clean_artifacts(artifacts)?;
         let escalated_by_limit = self.write(|c| {
             let current = Self::get_task_in(c, id)?;
             if current.draft {
@@ -1912,7 +1997,16 @@ impl Store {
                 return Err(Error::Invalid("cannot hand off a parent task; hand off a subtask instead".into()));
             }
             Self::check_doing_holder(&current, caller)?;
-            Self::perform_handoff_in(c, &current, caller, next_to, Some(comment.body), clean_url.as_deref(), false)
+            Self::perform_handoff_in(
+                c,
+                &current,
+                caller,
+                next_to,
+                Some(comment.body),
+                clean_url.as_deref(),
+                &clean_arts,
+                false,
+            )
         })?;
         Ok(HandoffResult { task: self.get_task(id)?, escalated_by_limit })
     }
@@ -1926,9 +2020,21 @@ impl Store {
         comment_body: &str,
         url: Option<&str>,
     ) -> Result<Task> {
+        self.escalate_task_with_artifacts(id, caller, comment_body, url, &[])
+    }
+
+    pub fn escalate_task_with_artifacts(
+        &self,
+        id: i64,
+        caller: &str,
+        comment_body: &str,
+        url: Option<&str>,
+        artifacts: &[NewArtifact],
+    ) -> Result<Task> {
         let caller = clean_required_agent(caller, "caller")?;
         let comment = check_handoff(&NewComment { author: caller, body: comment_body })?;
         let clean_url = url.map(clean_url).transpose()?;
+        let clean_arts = clean_artifacts(artifacts)?;
         self.write(|c| {
             let current = Self::get_task_in(c, id)?;
             if current.draft {
@@ -1941,7 +2047,7 @@ impl Store {
                 return Err(Error::Invalid("cannot escalate a parent task; escalate a subtask instead".into()));
             }
             Self::check_doing_holder(&current, caller)?;
-            Self::perform_escalate_in(c, &current, caller, Some(comment.body), clean_url.as_deref())
+            Self::perform_escalate_in(c, &current, caller, Some(comment.body), clean_url.as_deref(), &clean_arts)
         })?;
         self.get_task(id)
     }
@@ -2018,6 +2124,7 @@ impl Store {
                     &caller_norm,
                     comment.map(|cm| cm.body),
                     None,
+                    &[],
                 )?;
                 return Ok(());
             }
@@ -2033,6 +2140,7 @@ impl Store {
                     target,
                     comment.map(|cm| cm.body),
                     None,
+                    &[],
                     true,
                 )?;
                 return Ok(());
@@ -2107,6 +2215,7 @@ impl Store {
                     target,
                     comment.map(|cm| cm.body),
                     None,
+                    &[],
                     false,
                 )?;
                 return Ok(());
@@ -2209,9 +2318,38 @@ impl Store {
         comment: Option<NewComment<'_>>,
         actor: Option<&str>,
     ) -> Result<Task> {
+        self.update_task_with_comment_and_artifacts_as(id, patch, comment, actor, &[])
+    }
+
+    pub fn update_task_with_comment_and_artifacts_as(
+        &self,
+        id: i64,
+        patch: TaskPatch,
+        comment: Option<NewComment<'_>>,
+        actor: Option<&str>,
+        artifacts: &[NewArtifact],
+    ) -> Result<Task> {
         let edit = self.check_edit(&patch)?;
         let comment = comment.as_ref().map(check_handoff).transpose()?;
-        self.write(|c| self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor))?;
+        let clean_arts = clean_artifacts(artifacts)?;
+        let art_author = comment.as_ref().map(|c| c.author).or(actor).unwrap_or("agent");
+        self.write(|c| {
+            self.apply_update_with_actor_in(c, id, &edit, comment.as_ref(), actor)?;
+            if !clean_arts.is_empty() {
+                let cm_id = if comment.is_some() {
+                    c.query_row(
+                        "SELECT id FROM comments WHERE task_id = ?1 AND author = ?2 ORDER BY id DESC LIMIT 1",
+                        params![id, art_author],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
+                Self::insert_artifacts_in(c, id, cm_id, art_author, &clean_arts)?;
+            }
+            Ok(())
+        })?;
         self.get_task(id)
     }
 
@@ -2336,6 +2474,9 @@ impl Store {
                 .copied()
                 .filter(|agent| existing_agents.insert((*agent).to_string()))
                 .collect();
+            for agent in &to_create {
+                ensure_assignable(agent, None)?;
+            }
             let total_after = existing_count + to_create.len();
             if joined_group {
                 let origin_who = origin.assigned_to.as_deref().unwrap_or("shared");
@@ -2454,6 +2595,9 @@ impl Store {
         let current_project_id: i64 =
             c.query_row("SELECT project_id FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let target_project_id = patch.project_id.unwrap_or(current_project_id);
+        if let Some(Some(a)) = edit.assigned_to {
+            ensure_assignable(a, current.assigned_to.as_deref())?;
+        }
         let has_children: bool = Self::has_children_in(c, id)?;
         // A parent task must never hold a single assigned_to (otherwise watchdogs would wake a single agent on it).
         if (has_children || current.missing_children > 0) && matches!(edit.assigned_to, Some(Some(_))) {
@@ -3073,11 +3217,27 @@ impl Store {
         body: &str,
         images: &[String],
     ) -> Result<Comment> {
+        self.add_comment_from_agent_with_artifacts(task_id, caller, body, images, &[])
+    }
+
+    pub fn add_comment_from_agent_with_artifacts(
+        &self,
+        task_id: i64,
+        caller: &str,
+        body: &str,
+        images: &[String],
+        artifacts: &[NewArtifact],
+    ) -> Result<Comment> {
         let author = match caller.trim() {
             "" => "agent",
             a => a,
         };
-        self.add_comment_inner(task_id, author, body, images, false)
+        let clean_arts = clean_artifacts(artifacts)?;
+        let comment = self.add_comment_inner(task_id, author, body, images, false)?;
+        if !clean_arts.is_empty() {
+            self.write(|c| Self::insert_artifacts_in(c, task_id, Some(comment.id), author, &clean_arts))?;
+        }
+        Ok(comment)
     }
 
     fn add_comment_inner(
@@ -3143,6 +3303,77 @@ impl Store {
 
     fn image_row(r: &Row) -> rusqlite::Result<Image> {
         Ok(Image { id: r.get(0)?, task_id: r.get(1)?, comment_id: r.get(2)?, file: r.get(3)? })
+    }
+
+    const ARTIFACT_SELECT: &str =
+        "SELECT id, task_id, comment_id, label, path, sha256, url, created_by, created_at FROM task_artifacts";
+
+    fn artifact_row(r: &Row) -> rusqlite::Result<Artifact> {
+        Ok(Artifact {
+            id: r.get(0)?,
+            task_id: r.get(1)?,
+            comment_id: r.get(2)?,
+            label: r.get(3)?,
+            path: r.get(4)?,
+            sha256: r.get(5)?,
+            url: r.get(6)?,
+            created_by: r.get(7)?,
+            created_at: r.get(8)?,
+        })
+    }
+
+    fn insert_artifacts_in(
+        c: &Connection,
+        task_id: i64,
+        comment_id: Option<i64>,
+        created_by: &str,
+        items: &[NewArtifact],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO task_artifacts (task_id, comment_id, label, path, sha256, url, created_by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for a in items {
+            stmt.execute(params![task_id, comment_id, a.label, a.path, a.sha256, a.url, created_by])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_artifacts(&self, task_id: i64) -> Result<Vec<Artifact>> {
+        let mut stmt =
+            self.conn.prepare_cached(&format!("{} WHERE task_id = ?1 ORDER BY id", Self::ARTIFACT_SELECT))?;
+        let rows = stmt.query_map([task_id], Self::artifact_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_artifacts(
+        &self,
+        task_id: i64,
+        comment_id: Option<i64>,
+        created_by: &str,
+        items: &[NewArtifact],
+    ) -> Result<Vec<Artifact>> {
+        let clean = clean_artifacts(items)?;
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let author = clean_author(created_by);
+        self.get_task(task_id)?;
+        self.write(|c| Self::insert_artifacts_in(c, task_id, comment_id, author, &clean))?;
+        self.list_artifacts(task_id)
+    }
+
+    pub fn delete_artifact(&self, id: i64) -> Result<Artifact> {
+        let artifact = self
+            .conn
+            .query_row(&format!("{} WHERE id = ?1", Self::ARTIFACT_SELECT), [id], Self::artifact_row)
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("no artifact {id}")))?;
+        self.conn.execute("DELETE FROM task_artifacts WHERE id = ?1", [id])?;
+        Ok(artifact)
     }
 
     pub fn delete_image(&self, id: i64) -> Result<Image> {
@@ -3432,6 +3663,40 @@ fn clean_tags(input: &str) -> Vec<String> {
     tags
 }
 
+fn clean_artifact(input: &NewArtifact) -> Result<NewArtifact> {
+    let label = input.label.trim();
+    let path = input.path.trim();
+    let sha256_raw = input.sha256.trim();
+    let url = clean_url(&input.url)?;
+    if label.is_empty() && path.is_empty() && url.is_empty() {
+        return Err(Error::Invalid("artifact requires at least one of label, path, or url".into()));
+    }
+    if label.chars().count() > ARTIFACT_LABEL_MAX {
+        return Err(Error::Invalid(format!("artifact label exceeds {ARTIFACT_LABEL_MAX} characters")));
+    }
+    if path.chars().count() > ARTIFACT_PATH_MAX {
+        return Err(Error::Invalid(format!("artifact path exceeds {ARTIFACT_PATH_MAX} characters")));
+    }
+    let sha256 = if sha256_raw.is_empty() {
+        String::new()
+    } else if (8..=64).contains(&sha256_raw.len()) && sha256_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        sha256_raw.to_ascii_lowercase()
+    } else {
+        return Err(Error::Invalid(format!("invalid artifact sha256 {sha256_raw:?}; expected 8-64 hex characters")));
+    };
+    Ok(NewArtifact { label: label.to_string(), path: path.to_string(), sha256, url })
+}
+
+fn clean_artifacts(items: &[NewArtifact]) -> Result<Vec<NewArtifact>> {
+    if items.len() > MAX_ARTIFACTS_PER_CALL {
+        return Err(Error::Invalid(format!(
+            "too many artifacts ({}); max {MAX_ARTIFACTS_PER_CALL} per call",
+            items.len()
+        )));
+    }
+    items.iter().map(clean_artifact).collect()
+}
+
 /// Any site will do, but only http and https: the board makes it a link people click.
 fn clean_url(input: &str) -> Result<String> {
     let url = input.trim();
@@ -3560,6 +3825,29 @@ fn clean_required_agent(input: &str, field: &str) -> Result<&'static str> {
     }
     let valid = AGENTS.iter().map(|a| a.id).collect::<Vec<_>>().join(", ");
     Err(Error::Invalid(format!("invalid {field} {text:?}; use one of: {valid}")))
+}
+
+fn active_agents_list() -> String {
+    AGENTS.iter().filter(|a| !a.retired).map(|a| a.id).collect::<Vec<_>>().join(", ")
+}
+
+/// Ensures an agent id is not retired unless it is unchanged on an existing historical task.
+fn ensure_assignable(id: &str, current: Option<&str>) -> Result<()> {
+    if current.is_some_and(|c| c.eq_ignore_ascii_case(id)) {
+        return Ok(());
+    }
+    if AGENTS.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.retired) {
+        let active = active_agents_list();
+        return Err(Error::Invalid(format!("agent '{id}' is retired; assign to one of: {active}")));
+    }
+    Ok(())
+}
+
+/// Validates a required agent id that must also be active (not retired), e.g. `handoff_task.next_to`.
+fn clean_assignable_agent(input: &str, field: &str) -> Result<&'static str> {
+    let id = clean_required_agent(input, field)?;
+    ensure_assignable(id, None)?;
+    Ok(id)
 }
 
 /// Validates and normalizes `assigned_to` against `AGENTS` (case-insensitive, stored lowercase).
@@ -5335,8 +5623,10 @@ mod tests {
     #[test]
     fn assigned_to_validates_against_canonical_agents() {
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
-        assert_eq!(ids, vec!["forge", "khai", "lens", "kai", "minh", "an", "nexus", "ember", "phong"]);
+        assert_eq!(ids, vec!["agy-cli", "forge", "khai", "lens", "kai", "minh", "an", "nexus", "ember", "phong"]);
         assert!(!ids.contains(&"orion") && !ids.contains(&"atlas"));
+        assert!(AGENTS.iter().any(|a| a.id == "forge" && a.retired));
+        assert!(AGENTS.iter().any(|a| a.id == "agy-cli" && !a.retired));
 
         let (_dir, s) = store();
         let p = s.create_project("api", "", None).unwrap();
@@ -5613,9 +5903,9 @@ mod tests {
         assert!(events_since(before).is_empty());
         assert_eq!(s.changes().unwrap(), changes);
 
-        // Changing assigned_to -> "forge" emits 1 task.updated.
+        // Changing assigned_to -> "agy-cli" emits 1 task.updated.
         let before = s.last_event().unwrap();
-        s.update_task(t, TaskPatch { assigned_to: Some("forge".into()), ..Default::default() }).unwrap();
+        s.update_task(t, TaskPatch { assigned_to: Some("agy-cli".into()), ..Default::default() }).unwrap();
         let evs = events_since(before);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, "task.updated");
@@ -5867,7 +6157,7 @@ mod tests {
                 p.id,
                 "Bad list",
                 TaskPatch::default(),
-                &["lens".into(), "khaii".into(), "forge".into()],
+                &["lens".into(), "khaii".into(), "agy-cli".into()],
             )
             .unwrap_err();
         assert!(err.to_string().contains("unknown agent"), "{err}");
@@ -5890,7 +6180,7 @@ mod tests {
                     created_by: Some("user".into()),
                     ..Default::default()
                 },
-                &["lens".into(), "FORGE".into(), "kai".into(), "lens".into()],
+                &["lens".into(), "AGY-CLI".into(), "kai".into(), "lens".into()],
             )
             .unwrap();
         let group_id = r3.clone_group.clone().expect("clone_group should be set");
@@ -5898,7 +6188,7 @@ mod tests {
         assert_eq!(r3.tasks.len(), 3);
         assert_eq!(r3.created.len(), 3);
         let agents: Vec<&str> = r3.tasks.iter().map(|t| t.assigned_to.as_deref().unwrap()).collect();
-        assert_eq!(agents, vec!["lens", "forge", "kai"]);
+        assert_eq!(agents, vec!["lens", "agy-cli", "kai"]);
         for (idx, t) in r3.tasks.iter().enumerate() {
             assert_eq!(t.parent_id, None, "clones must not have parent_id");
             assert_eq!(t.children_total, 0);
@@ -5928,7 +6218,8 @@ mod tests {
         // Complete blocker so agents can see and claim their own clones.
         s.move_task(blocker.id, "done", None).unwrap();
         let lens_todo: Vec<i64> = s.available_todo_for(Some(p.id), "lens").unwrap().into_iter().map(|t| t.id).collect();
-        let forge_todo: Vec<i64> = s.available_todo_for(Some(p.id), "forge").unwrap().into_iter().map(|t| t.id).collect();
+        let forge_todo: Vec<i64> =
+            s.available_todo_for(Some(p.id), "agy-cli").unwrap().into_iter().map(|t| t.id).collect();
         let nexus_todo: Vec<i64> = s.available_todo_for(Some(p.id), "nexus").unwrap().into_iter().map(|t| t.id).collect();
         assert!(lens_todo.contains(&r3.tasks[0].id));
         assert!(!lens_todo.contains(&r3.tasks[1].id));
@@ -5950,7 +6241,7 @@ mod tests {
             .update_task_clones(
                 r3.tasks[0].id,
                 TaskPatch::default(),
-                &["LENS".into(), "forge".into()],
+                &["LENS".into(), "agy-cli".into()],
                 None,
             )
             .unwrap();
@@ -6575,17 +6866,118 @@ mod tests {
 
         let s = Store::open(&db_path, None).unwrap();
         s.migrate().unwrap();
-        assert_eq!(s.schema_version().unwrap(), 23);
-        assert_eq!(LATEST_SCHEMA_VERSION, 23);
+        assert_eq!(s.schema_version().unwrap(), 24);
+        assert_eq!(LATEST_SCHEMA_VERSION, 24);
         assert_eq!(COMPATIBLE_FROM, 4);
         // Second call is idempotent.
         s.migrate().unwrap();
-        assert_eq!(s.schema_version().unwrap(), 23);
+        assert_eq!(s.schema_version().unwrap(), 24);
 
         let tasks = s.list_tasks(Some(pid), None).unwrap();
         assert_eq!(tasks.len(), 3);
         assert!(tasks.iter().all(|t| !t.draft && t.clone_group.is_none()));
         assert!(s.available_todo_for(Some(pid), "ember").unwrap().iter().any(|t| t.title == "old assigned"));
         assert!(s.available_todo_for(Some(pid), "forge").unwrap().iter().any(|t| t.title == "old shared"));
+    }
+
+    #[test]
+    fn retired_agent_rejected_on_new_assign_but_history_kept() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+
+        let err = s
+            .create_task_in(p.id, "Bad", TaskPatch { assigned_to: Some("forge".into()), ..Default::default() })
+            .unwrap_err();
+        assert!(err.to_string().contains("retired"), "{err}");
+
+        let ok = s
+            .create_task_in(p.id, "Good", TaskPatch { assigned_to: Some("agy-cli".into()), ..Default::default() })
+            .unwrap();
+        let err = s
+            .update_task(ok.id, TaskPatch { assigned_to: Some("forge".into()), ..Default::default() })
+            .unwrap_err();
+        assert!(err.to_string().contains("retired"), "{err}");
+
+        let err = s.handoff_task(ok.id, "agy-cli", "forge", "handoff to retired", None).unwrap_err();
+        assert!(err.to_string().contains("retired"), "{err}");
+
+        // Existing legacy task assigned to `forge` stays readable and editable without changing assignee.
+        s.conn.execute("UPDATE tasks SET assigned_to = 'forge' WHERE id = ?1", [ok.id]).unwrap();
+        let kept = s.update_task(ok.id, TaskPatch { priority: Some("P1".into()), ..Default::default() }).unwrap();
+        assert_eq!(kept.assigned_to.as_deref(), Some("forge"));
+        assert_eq!(kept.priority, Some(1));
+    }
+
+    #[test]
+    fn artifacts_crud_validation_and_cascade() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let t = s
+            .create_task_in(p.id, "Ship", TaskPatch { assigned_to: Some("agy-cli".into()), ..Default::default() })
+            .unwrap();
+
+        // Rejects empty entry, bad url scheme, and bad sha256.
+        assert!(
+            s.add_artifacts(t.id, None, "agy-cli", &[NewArtifact { ..Default::default() }])
+                .unwrap_err()
+                .to_string()
+                .contains("at least one")
+        );
+        assert!(
+            s.add_artifacts(
+                t.id,
+                None,
+                "agy-cli",
+                &[NewArtifact { url: "javascript:alert(1)".into(), ..Default::default() }],
+            )
+            .is_err()
+        );
+        assert!(
+            s.add_artifacts(
+                t.id,
+                None,
+                "agy-cli",
+                &[NewArtifact { path: "/tmp/a".into(), sha256: "not-hex!".into(), ..Default::default() }],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("sha256")
+        );
+
+        let before_changes = s.changes().unwrap();
+        let res = s
+            .handoff_task_with_artifacts(
+                t.id,
+                "agy-cli",
+                "lens",
+                "Completed: built binary.",
+                None,
+                &[NewArtifact {
+                    label: "Report".into(),
+                    path: "/tmp/report.md".into(),
+                    sha256: "ABCDEF0123456789".into(),
+                    url: "https://example.com/report".into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(res.task.assigned_to.as_deref(), Some("lens"));
+        assert!(s.changes().unwrap() > before_changes);
+
+        let arts = s.list_artifacts(t.id).unwrap();
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].label, "Report");
+        assert_eq!(arts[0].sha256, "abcdef0123456789");
+        assert_eq!(arts[0].created_by, "agy-cli");
+        assert!(arts[0].comment_id.is_some());
+
+        let deleted = s.delete_artifact(arts[0].id).unwrap();
+        assert_eq!(deleted.id, arts[0].id);
+        assert!(s.list_artifacts(t.id).unwrap().is_empty());
+
+        // Cascade delete removes artifacts when task is deleted.
+        s.add_artifacts(t.id, None, "lens", &[NewArtifact { label: "Keep".into(), ..Default::default() }]).unwrap();
+        assert_eq!(s.list_artifacts(t.id).unwrap().len(), 1);
+        s.delete_task(t.id).unwrap();
+        assert!(s.list_artifacts(t.id).unwrap().is_empty());
     }
 }

@@ -75,6 +75,8 @@ struct TaskOut {
     clone_group: Option<String>,
     waits_on: Vec<String>,
     images: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<store::Artifact>,
     status: String,
     created_at: String,
     updated_at: String,
@@ -86,7 +88,13 @@ fn is_zero(n: &i64) -> bool {
 }
 
 impl TaskOut {
-    fn new(task: Task, comments: Vec<Comment>, images: Vec<String>, waits_on: Vec<String>) -> Self {
+    fn new(
+        task: Task,
+        comments: Vec<Comment>,
+        images: Vec<String>,
+        waits_on: Vec<String>,
+        artifacts: Vec<store::Artifact>,
+    ) -> Self {
         Self {
             key: task.key(),
             id: task.id,
@@ -111,6 +119,7 @@ impl TaskOut {
             clone_group: task.clone_group,
             waits_on,
             images,
+            artifacts,
             status: task.status,
             created_at: task.created_at,
             updated_at: task.updated_at,
@@ -152,7 +161,8 @@ fn collect(store: &Store, only: Option<&str>, images: &Path) -> Result<Board> {
             let comments = store.list_comments(task.id)?;
             let paths = store.list_images(task.id)?.into_iter().map(|i| images.join(i.file).display().to_string());
             let waits = store.task_links(task.id, false)?.into_iter().map(|t| format!("{}#{}", t.project, t.id));
-            tasks.push(TaskOut::new(task, comments, paths.collect(), waits.collect()));
+            let artifacts = store.list_artifacts(task.id)?;
+            tasks.push(TaskOut::new(task, comments, paths.collect(), waits.collect(), artifacts));
         }
         // Keep exported project counts consistent when draft tasks are omitted.
         project.total = tasks.len() as i64;
@@ -245,6 +255,25 @@ fn markdown(board: &Board) -> String {
                 }
                 if !t.images.is_empty() {
                     let _ = writeln!(md, "Images: {}.", t.images.join(", "));
+                }
+                if !t.artifacts.is_empty() {
+                    md.push_str("\nArtifacts:\n\n");
+                    for a in &t.artifacts {
+                        let mut parts = Vec::new();
+                        if !a.label.is_empty() {
+                            parts.push(format!("**{}**", a.label));
+                        }
+                        if !a.path.is_empty() {
+                            parts.push(format!("`{}`", a.path));
+                        }
+                        if !a.sha256.is_empty() {
+                            parts.push(format!("sha256:`{}`", a.sha256));
+                        }
+                        if !a.url.is_empty() {
+                            parts.push(format!("<{}>", a.url));
+                        }
+                        let _ = writeln!(md, "- {} (by {})", parts.join(" · "), a.created_by);
+                    }
                 }
                 if !t.description.is_empty() {
                     let _ = write!(md, "\n{}\n", t.description);

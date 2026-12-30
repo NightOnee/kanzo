@@ -215,6 +215,7 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/tasks/{id}/move", post(move_task))
         .route("/api/tasks/{id}/comments", post(add_comment))
         .route("/api/comments/{id}", delete(delete_comment))
+        .route("/api/artifacts/{id}", delete(delete_artifact))
         .route("/api/images", post(save_image).layer(DefaultBodyLimit::max(IMAGE_LIMIT)))
         .route("/api/images/{id}", delete(delete_image))
         .route("/api/tasks/{id}/images", post(attach_image))
@@ -879,6 +880,8 @@ async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Respon
 
 #[derive(Serialize)]
 struct TaskReply {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<store::Artifact>,
     blocks: Vec<store::TaskLink>,
     children: Vec<store::TaskLink>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -897,6 +900,7 @@ async fn get_task(State(home): Shared, Path(id): Path<i64>) -> Response {
         let parent = task.parent_id.map(|pid| s.parent_link(pid)).transpose()?.flatten();
         let clones = task.clone_group.as_deref().map(|g| s.clone_links(g)).transpose()?.unwrap_or_default();
         Ok(TaskReply {
+            artifacts: s.list_artifacts(id)?,
             blocks: s.task_links(id, true)?,
             children: s.child_links(id)?,
             clones,
@@ -1108,6 +1112,10 @@ async fn image_file(State(home): Shared, Path(file): Path<String>) -> Response {
 
 async fn delete_comment(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |h, s| h.deleting_images(s, ImagesOf::Comment(id), || s.delete_comment(id))).await
+}
+
+async fn delete_artifact(State(home): Shared, Path(id): Path<i64>) -> Response {
+    with_store(home, move |_, s| s.delete_artifact(id)).await
 }
 
 async fn save_image(State(home): Shared, headers: HeaderMap, body: Bytes) -> Reply {
@@ -2280,7 +2288,7 @@ mod tests {
                 human: None,
                 waits_on: None,
                 assigned_to: None,
-                assign_many: Some(vec!["lens".into(), "forge".into(), "kai".into()]),
+                assign_many: Some(vec!["lens".into(), "agy-cli".into(), "kai".into()]),
                 parent: None,
                 draft: None,
             };
@@ -2311,7 +2319,7 @@ mod tests {
             // Duplicate assign_many adds 0 clones; adding nexus adds only 1 clone.
             let patch_c0 = format!("PATCH /api/tasks/{c0} HTTP/1.0\r\nHost: 127.0.0.1:PORT");
             assert_eq!(
-                status(&home, Net::Private, &[], None, &patch_c0, r#"{"assign_many":["lens","forge"]}"#).await,
+                status(&home, Net::Private, &[], None, &patch_c0, r#"{"assign_many":["lens","agy-cli"]}"#).await,
                 "200"
             );
             assert_eq!(home.store().unwrap().clone_links(&group_id).unwrap().len(), 3);

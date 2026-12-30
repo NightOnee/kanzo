@@ -1611,7 +1611,7 @@ async function refreshTask() {
   // Another task may have taken the panel meanwhile.
   if (state.task !== id) return;
   // A board on an older version sends neither list.
-  const { task, comments, images, waits_on = [], blocks = [], parent = null, children = [], clones = [] } = data;
+  const { task, comments, images, artifacts = [], waits_on = [], blocks = [], parent = null, children = [], clones = [] } = data;
   panelTask = task;
   panelWaits = waits_on.map(key).join(", ");
   $("#p-key").textContent = key(task);
@@ -1631,6 +1631,7 @@ async function refreshTask() {
   $("#p-priority").value = priorityLabel(task);
   const assigned = $("#p-assigned");
   const agents = (state.board && state.board.agents) || [];
+  const assignableAgents = agents.filter((a) => !a.retired);
   const current = task.assigned_to || "";
   const isParent = children.length > 0 || (task.missing_children || 0) > 0;
   const cloneIds = clones.map((c) => c.id);
@@ -1654,8 +1655,9 @@ async function refreshTask() {
   }
   const isDraft = Boolean(task.draft && draftTask && draftTask.id === task.id);
   const draftCloned = isDraft && cloneIds.length > 1;
-  const extra = current && !agents.some((a) => a.id === current) ? current : "";
-  const sig = JSON.stringify([isDraft, agents, extra]);
+  const currentRetired = current ? agents.find((a) => a.id === current && a.retired) : null;
+  const extra = current && !assignableAgents.some((a) => a.id === current) ? current : "";
+  const sig = JSON.stringify([isDraft, assignableAgents, extra, currentRetired ? currentRetired.label : ""]);
   if (assigned.dataset.sig !== sig) {
     const emptyOptions = isDraft
       ? [
@@ -1665,9 +1667,12 @@ async function refreshTask() {
       : [el("option", { value: "" }, tr("Anyone (shared)"))];
     assigned.replaceChildren(
       ...emptyOptions,
-      ...agents.map((a) => el("option", { value: a.id }, a.label)),
+      ...assignableAgents.map((a) => el("option", { value: a.id }, a.label)),
     );
-    if (extra) assigned.append(el("option", { value: extra }, tr("{0} (unknown)", extra)));
+    if (extra) {
+      const label = currentRetired ? currentRetired.label : tr("{0} (unknown)", extra);
+      assigned.append(el("option", { value: extra }, label));
+    }
     assigned.dataset.sig = sig;
   }
   assigned.value = !isDraft ? current
@@ -1683,17 +1688,18 @@ async function refreshTask() {
   } else if (draftCloned) {
     parentNote.textContent = tr("Clones ({0}): {1}", cloneIds.length, cloneAgents.join(", "));
   }
-  const canFanout = !parent && !isParent && !["done", "closed"].includes(task.status) && agents.length > 0;
+  const canFanout = !parent && !isParent && !["done", "closed"].includes(task.status) && assignableAgents.length > 0;
   const assignMany = $("#p-assign-many");
   assignMany.hidden = !canFanout;
   if (canFanout) {
     const groupAgents = clones.map((c) => (c.assigned_to || "").toLowerCase()).filter(Boolean);
     const lockedAgents = groupAgents;
     const prechecked = lockedAgents.length ? lockedAgents : (current ? [current.toLowerCase()] : []);
-    const listSig = JSON.stringify([task.id, agents.map((a) => a.id), lockedAgents, prechecked]);
+    const pickerAgents = agents.filter((a) => !a.retired || lockedAgents.includes(a.id.toLowerCase()));
+    const listSig = JSON.stringify([task.id, pickerAgents.map((a) => a.id), lockedAgents, prechecked]);
     const listEl = $("#p-assign-list");
     if (listEl.dataset.sig !== listSig) {
-      listEl.replaceChildren(...agents.map((a) => {
+      listEl.replaceChildren(...pickerAgents.map((a) => {
         const lower = a.id.toLowerCase();
         const locked = lockedAgents.includes(lower);
         const checked = prechecked.includes(lower);
@@ -1764,6 +1770,28 @@ async function refreshTask() {
     thumb(i.file, async () => {
       try { await api("DELETE", `/images/${i.id}`); refreshTask(); } catch (err) { toast(err.message); }
     })));
+  const artSection = $("#p-artifacts-section");
+  if (artSection) {
+    artSection.hidden = !artifacts.length;
+    $("#p-artifact-count").textContent = artifacts.length ? String(artifacts.length) : "";
+    const copyVal = (v, label) => () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(v).then(() => toast(tr("Copied {0}", label))).catch(() => {});
+      }
+    };
+    $("#p-artifacts").replaceChildren(...artifacts.map((a) => {
+      const safeUrl = a.url && /^https?:\/\//i.test(a.url) ? a.url : "";
+      const shortHash = a.sha256 ? `${a.sha256.slice(0, 12)}${a.sha256.length > 12 ? "…" : ""}` : "";
+      return el("div", { class: "artifact-item" },
+        a.label ? el("span", { class: "artifact-label" }, a.label) : null,
+        a.path ? el("button", { type: "button", class: "artifact-code", title: tr("Copy path"), onclick: copyVal(a.path, "path") }, a.path) : null,
+        shortHash ? el("button", { type: "button", class: "artifact-hash", title: a.sha256, onclick: copyVal(a.sha256, "sha256") }, `sha256:${shortHash}`) : null,
+        safeUrl ? el("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, safeUrl) : null,
+        el("span", { class: "artifact-meta" }, a.created_by || ""),
+        el("button", { type: "button", class: "remove", title: tr("Delete artifact"), "aria-label": tr("Delete artifact"),
+                       onclick: () => deleteArtifact(a) }, icon("trash")));
+    }));
+  }
   $("#p-comments").replaceChildren(...comments.map((c) => {
     const body = el("div", { class: "md" });
     body.innerHTML = markdown(c.body);
@@ -1775,6 +1803,15 @@ async function refreshTask() {
       c.body ? body : null,
       attached.length ? el("div", { class: "thumbs" }, attached.map((i) => thumb(i.file))) : null);
   }));
+}
+
+async function deleteArtifact(a) {
+  if (!(await ask(tr("Delete this artifact? This cannot be undone.")))) return;
+  try {
+    await api("DELETE", `/artifacts/${a.id}`);
+    await refreshTask();
+    loadBoard();
+  } catch (err) { toast(err.message); }
 }
 
 async function deleteComment(c) {
