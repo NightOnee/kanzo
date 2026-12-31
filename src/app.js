@@ -183,6 +183,8 @@ const ICONS = {
   archive: '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
   restore: '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>',
   share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
+  arrowUpToLine: '<path d="M5 3h14M12 21V7m-7 7 7-7 7 7"/>',
+  arrowDownToLine: '<path d="M5 21h14M12 3v14m7-7-7 7-7-7"/>',
 };
 
 function icon(name, color) {
@@ -1941,6 +1943,14 @@ $("#p-edge").addEventListener("pointerdown", (down) => {
   };
 });
 
+const panelBody = $(".panel .body");
+function scrollPanelTo(top) {
+  if (!panelBody) return;
+  if (panelBody.scrollTo) panelBody.scrollTo({ top, behavior: "smooth" });
+  else panelBody.scrollTop = top;
+}
+$("#p-scroll-top").addEventListener("click", () => scrollPanelTo(0));
+$("#p-scroll-bottom").addEventListener("click", () => scrollPanelTo(panelBody.scrollHeight));
 $("#p-close").addEventListener("click", closeTask);
 $("#p-confirm").addEventListener("click", confirmDraft);
 $("#p-key").addEventListener("click", () => { if (panelTask) copyKey(key(panelTask)); });
