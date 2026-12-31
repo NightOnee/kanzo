@@ -2081,6 +2081,7 @@ mod tests {
             remotes: vec!["git@gitlab.com:acme/api.git".into()],
             images,
             host: Default::default(),
+            rate_limiter: Arc::new(RateLimiter::from_env()),
         };
         assert_eq!(ctx.remote("Acme/API"), "git@gitlab.com:acme/api.git");
         assert_eq!(ctx.remote("https://git.example.com/acme/api"), "https://git.example.com/acme/api");
@@ -2103,6 +2104,7 @@ mod tests {
             remotes: Vec::new(),
             images,
             host: Default::default(),
+            rate_limiter: Arc::new(RateLimiter::from_env()),
         };
         let hint = ctx.project(&store, None).unwrap_err().to_string();
         assert!(hint.contains(store::ALL_ARCHIVED), "{hint}");
@@ -2690,8 +2692,8 @@ mod tests {
 
             let mut local = Agent::start(host.clone(), folder.path());
 
-            // create_task rejects typos, retired agents, and removed Antigravity agents without creating a task.
-            for bad in ["khaii", "orion", "atlas", "an", "minh", "phong"] {
+            // create_task rejects typos and removed retired agents without creating a task.
+            for bad in ["khaii", "orion", "atlas"] {
                 let res = local
                     .send(call_message(
                         "create_task",
@@ -2702,7 +2704,8 @@ mod tests {
                     .unwrap();
                 assert_eq!(res["result"]["isError"], true, "bad={bad}: {res}");
                 assert!(
-                    text(&res).contains("unknown agent") && text(&res).contains("forge, khai, lens, kai, nexus, ember"),
+                    text(&res).contains("unknown agent")
+                        && text(&res).contains("agy-cli, forge, khai, lens, kai, minh, an, nexus, ember, phong"),
                     "{res}"
                 );
             }

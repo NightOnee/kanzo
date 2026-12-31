@@ -1896,7 +1896,7 @@ mod tests {
             assert!(agents.iter().any(|a| a["id"] == "lens" && a["label"] == "lens — Lens (Hermes, VPS)"));
 
             let post = "POST /api/tasks HTTP/1.0\r\nHost: 127.0.0.1:PORT";
-            for bad in ["khaii", "orion", "an", "minh", "phong"] {
+            for bad in ["khaii", "orion", "atlas", "forge"] {
                 let body = format!(r#"{{"project":"api","title":"bad","assigned_to":"{bad}"}}"#);
                 assert_eq!(status(&home, Net::Private, &[], None, post, &body).await, "400", "bad={bad}");
             }

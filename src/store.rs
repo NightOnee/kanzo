@@ -11,7 +11,7 @@ use std::time::Duration;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The oldest schema version whose Kanzo can still use a database at the latest one.
 /// Adding a table or a column with a default leaves older versions working, so a board
@@ -554,7 +554,7 @@ pub struct Artifact {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NewArtifact {
     #[serde(default)]
     pub label: String,
@@ -1496,7 +1496,7 @@ impl Store {
     /// Create a task with optional multi-agent cloning (`assign_many`):
     /// - 0 agents: single shared task (`assigned_to = None`).
     /// - 1 unique agent: single task assigned directly to that agent (no `clone_group`).
-    /// - >= 2 unique agents: N independent tasks (`parent_id = NULL`, no synthetic parent)
+    /// - 2+ unique agents: N independent tasks (`parent_id = NULL`, no synthetic parent)
     ///   sharing one `clone_group` (`clone-<first_id>-<UTC timestamp>`), identical title/description/
     ///   tags/priority/url/waits_on/human/draft/step metadata, and a first system comment noting
     ///   `Clone i/N (<agent>) from <project>#<origin_id> · group <clone_group>`.
@@ -1855,6 +1855,7 @@ impl Store {
 
     /// Execute an atomic agent-to-agent handoff inside the caller's write transaction.
     /// Trips the ping-pong circuit breaker (`MAX_AUTO_HANDOFFS`) to `review + escalated=1` when exceeded.
+    #[allow(clippy::too_many_arguments)]
     fn perform_handoff_in(
         c: &Connection,
         current: &Task,
@@ -1957,6 +1958,7 @@ impl Store {
     }
 
     /// Atomic MCP tool: hand a task off from `caller` to another active canonical agent `next_to`.
+    #[cfg(test)]
     pub fn handoff_task(
         &self,
         id: i64,
@@ -2013,6 +2015,7 @@ impl Store {
 
     /// Atomic MCP tool: escalate a task to Human Review (`status=review, escalated=1`),
     /// pinning the holder before the `tasks_taken_by_ends` trigger clears `taken_by`.
+    #[cfg(test)]
     pub fn escalate_task(
         &self,
         id: i64,
@@ -2357,7 +2360,7 @@ impl Store {
     /// - All agent names are validated before any DB write begins.
     /// - 0 agents clears `assigned_to`.
     /// - 1 unique agent assigns directly (no clone created).
-    /// - >= 2 unique agents: assigns the task a `clone_group` (reusing its existing group if present),
+    /// - 2+ unique agents: assigns the task a `clone_group` (reusing its existing group if present),
     ///   keeps existing tasks in the group untouched (if the origin task is unassigned or a draft, it
     ///   receives the first agent in `agents`), and creates one independent clone (`parent_id = NULL`)
     ///   for each agent in `agents` that does not already have a task in the group (case-insensitive).
@@ -3210,6 +3213,7 @@ impl Store {
     }
 
     /// Add a comment authored by an authenticated MCP agent (never opens `escalated=true`, even if caller is named `"me"`/`"user"`).
+    #[cfg(test)]
     pub fn add_comment_from_agent(
         &self,
         task_id: i64,
@@ -6649,7 +6653,7 @@ mod tests {
         // Latest comment from AGENTS wins over assigned_to (ignores "me").
         assert_eq!(by_title("review esc").last_actor.as_deref(), Some("lens"));
         assert_eq!(by_title("review plain").last_actor.as_deref(), Some("kai"));
-        assert_eq!(by_title("human task").human, true);
+        assert!(by_title("human task").human);
         assert!(s.available_todo_for(Some(pid), "lens").unwrap().iter().any(|t| t.title == "todo assigned"));
         assert!(s.available_todo_for(Some(pid), "ember").unwrap().iter().any(|t| t.title == "child task"));
         assert!(!s.available_todo_for(Some(pid), "ember").unwrap().iter().any(|t| t.title == "parent task"));
